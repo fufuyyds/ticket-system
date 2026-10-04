@@ -1,0 +1,112 @@
+"""YAML 文件的进程内串行修改与原子替换。"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from collections.abc import Callable
+from copy import deepcopy
+from typing import TypeVar
+
+import yaml
+
+
+T = TypeVar("T")
+_LOCKS_GUARD = threading.Lock()
+_LOCKS: dict[str, threading.RLock] = {}
+_CACHE: dict[str, tuple[tuple[int, int] | None, object]] = {}
+
+
+def _path_lock(path: str) -> threading.RLock:
+    normalized = os.path.abspath(path)
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(normalized, threading.RLock())
+
+
+def _file_signature(path: str) -> tuple[int, int] | None:
+    try:
+        stat = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _cached_value_unlocked(path: str, default: T):
+    normalized = os.path.abspath(path)
+    signature = _file_signature(normalized)
+    cached = _CACHE.get(normalized)
+    if cached and cached[0] == signature:
+        return cached[1]
+
+    loaded = deepcopy(default)
+    if signature is not None:
+        try:
+            with open(normalized, "r", encoding="utf-8") as stream:
+                loaded = yaml.safe_load(stream) or deepcopy(default)
+        except FileNotFoundError:
+            loaded = deepcopy(default)
+            signature = _file_signature(normalized)
+    _CACHE[normalized] = (signature, deepcopy(loaded))
+    return _CACHE[normalized][1]
+
+
+def _load_unlocked(path: str, default: T) -> T:
+    return deepcopy(_cached_value_unlocked(path, default))
+
+
+def _save_unlocked(path: str, data) -> None:
+    normalized = os.path.abspath(path)
+    directory = os.path.dirname(normalized)
+    os.makedirs(directory, exist_ok=True)
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=f".{os.path.basename(normalized)}.",
+        suffix=".tmp",
+        dir=directory,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            if os.path.basename(normalized) == "accounts.yaml":
+                # JSON 是 YAML 1.2 的合法子集，旧读取器仍可读取；账号池在
+                # 数百条记录下用 JSON 序列化可避免 safe_dump 长时间持有 GIL。
+                json.dump(data, stream, ensure_ascii=False, separators=(",", ":"))
+            else:
+                yaml.safe_dump(
+                    data,
+                    stream,
+                    allow_unicode=True,
+                    default_flow_style=False,
+                    sort_keys=False,
+                )
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary_path, normalized)
+        _CACHE[normalized] = (_file_signature(normalized), deepcopy(data))
+    finally:
+        if os.path.exists(temporary_path):
+            os.unlink(temporary_path)
+
+
+def update_yaml_file(
+    path: str,
+    default: T,
+    updater: Callable[[T], T],
+) -> T:
+    """在同一把路径锁内读取、修改并原子替换 YAML。"""
+    with _path_lock(path):
+        updated = updater(_load_unlocked(path, default))
+        _save_unlocked(path, updated)
+        return updated
+
+
+def load_yaml_file(path: str, default: T) -> T:
+    """读取带文件签名校验的 YAML 快照。"""
+    with _path_lock(path):
+        return _load_unlocked(path, default)
+
+
+def select_yaml_file(path: str, default: T, selector: Callable[[T], object]):
+    """在缓存快照上选取少量数据，避免复制整份 YAML。"""
+    with _path_lock(path):
+        selected = selector(_cached_value_unlocked(path, default))
+        return deepcopy(selected)

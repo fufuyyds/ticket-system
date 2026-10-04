@@ -1,0 +1,35 @@
+services:
+  runtime-postgres:
+    image: postgres:16-alpine
+    container_name: ticket-dispatcher-postgres
+    restart: unless-stopped
+    env_file:
+      - /etc/ticket-dispatcher/runtime-postgres.env
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - ticket-dispatcher-postgres-data:/var/lib/postgresql/data
+    shm_size: 256mb
+    command:
+      - postgres
+      - -c
+      - max_connections=100
+      - -c
+      - shared_buffers=256MB
+      - -c
+      - effective_cache_size=1GB
+      - -c
+      - work_mem=4MB
+      - -c
+      - checkpoint_completion_target=0.9
+      - -c
+      - max_wal_size=1GB
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ticket_dispatcher -d ticket_dispatcher"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  ticket-dispatcher-postgres-data:
+    name: ticket-dispatcher-postgres-data

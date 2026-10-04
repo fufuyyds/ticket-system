@@ -1,0 +1,18 @@
+# Runtime and local secrets
+**/config/
+**/.env
+**/*.key
+**/*.db
+**/*.sqlite*
+**/__pycache__/
+**/*.pyc
+**/.venv/
+**/node_modules/
+**/dist/
+**/*.log
+# Local previews and screenshots
+**/*preview*.html
+**/*redesign*.html
+**/*five-pages*.html
+**/*only*.html
+**/*.png

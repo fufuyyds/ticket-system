@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="320" viewBox="0 0 1800 320">
+  <rect width="1800" height="320" fill="#f4f1ea"/>
+  <rect x="0" y="0" width="1800" height="62" fill="#f4f1ea"/>
+  <rect x="0" y="62" width="1800" height="258" fill="#24211d"/>
+  <rect x="0" y="62" width="470" height="258" fill="#2d2924"/>
+  <line x1="470" y1="62" x2="470" y2="320" stroke="#665b4e"/>
+  <rect x="50" y="18" width="26" height="26" rx="13" fill="#24211d"/><circle cx="63" cy="31" r="6" fill="#e1f8ad"/>
+  <text x="92" y="37" fill="#24211d" font-family="Arial, sans-serif" font-size="16" font-weight="800">TICKET / OPS</text>
+  <g font-family="Arial, sans-serif" font-size="13" font-weight="700"><text x="390" y="36" fill="#24211d">帮助</text><text x="440" y="36" fill="#24211d">设置</text><text x="1650" y="36" fill="#24211d">anon</text><text x="1712" y="36" fill="#8b8176">退出</text></g>
+  <g font-family="Arial, sans-serif" font-size="12" font-weight="700"><text x="55" y="103" fill="#a79b8c">01　控制台</text><text x="200" y="103" fill="#73695f">02　账号管理</text><text x="55" y="134" fill="#73695f">03　审计记录</text><text x="200" y="134" fill="#73695f">04　收益中心</text><text x="55" y="165" fill="#73695f">05　管理系统</text></g>
+  <rect x="45" y="191" width="370" height="1" fill="#62584d"/><text x="55" y="222" fill="#e1f8ad" font-family="monospace" font-size="10" letter-spacing="2">CURRENT WORKSPACE</text><text x="55" y="260" fill="#fff" font-family="Arial, sans-serif" font-size="24" font-weight="800">抢票申请工作台</text><text x="55" y="286" fill="#a79b8c" font-family="Arial, sans-serif" font-size="12">围绕申请审核与任务运行</text>
+  <text x="535" y="110" fill="#e1f8ad" font-family="monospace" font-size="11" letter-spacing="2">CONTROL / LIVE DISPATCH</text><text x="535" y="163" fill="#fff" font-family="Arial, sans-serif" font-size="38" font-weight="800">现在，开始调度。</text><text x="535" y="193" fill="#a79b8c" font-family="Arial, sans-serif" font-size="14">数据已同步 · 实时</text>
+  <rect x="1260" y="104" width="140" height="38" rx="19" fill="#e1f8ad"/><text x="1290" y="128" fill="#24211d" font-family="Arial, sans-serif" font-size="13" font-weight="800">B站　 CPP</text><rect x="1415" y="104" width="100" height="38" rx="19" fill="none" stroke="#6c6257"/><text x="1442" y="128" fill="#fff" font-family="Arial, sans-serif" font-size="12" font-weight="700">刷新</text><rect x="1530" y="104" width="144" height="38" rx="19" fill="#fff"/><text x="1560" y="128" fill="#24211d" font-family="Arial, sans-serif" font-size="12" font-weight="800">＋ 创建申请</text>
+  <text x="535" y="253" fill="#73695f" font-family="monospace" font-size="10" letter-spacing="2">QUEUE HEALTH</text><text x="535" y="282" fill="#fff" font-family="monospace" font-size="22">161　 /　 0　 /　 207</text><text x="835" y="282" fill="#e1f8ad" font-family="Arial, sans-serif" font-size="12">申请　待审　张票</text>
+  <line x1="0" y1="319" x2="1800" y2="319" stroke="#51483e"/>
+</svg>

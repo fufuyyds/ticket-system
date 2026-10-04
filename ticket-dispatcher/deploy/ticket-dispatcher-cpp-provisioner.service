@@ -1,0 +1,29 @@
+[Unit]
+Description=Ticket Dispatcher CPP Cloud Provisioner
+After=network-online.target ticket-dispatcher.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=__REPO_DIR__
+EnvironmentFile=__ENV_FILE__
+ExecStart=__VENV_PYTHON__ main.py cpp-provisioner
+Restart=always
+RestartSec=3
+TimeoutStopSec=30
+LimitNOFILE=65535:524288
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectClock=true
+ProtectControlGroups=true
+ProtectHostname=true
+ProtectKernelLogs=true
+ProtectKernelModules=true
+ProtectKernelTunables=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+[Install]
+WantedBy=multi-user.target

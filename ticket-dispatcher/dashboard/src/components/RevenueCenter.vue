@@ -1,0 +1,1519 @@
+<template>
+  <section class="revenue-page">
+    <header class="page-title section-page-title revenue-title">
+      <div>
+        <p class="eyebrow">Revenue / Activity accounting</p>
+        <div class="title-line">
+          <h1>活动收益中心</h1>
+          <BusinessSwitch />
+          <span class="freshness" :class="{ pending: loading }">
+            <i></i>{{ loading ? '正在核对收益' : freshnessText }}
+          </span>
+        </div>
+      </div>
+      <div class="title-actions">
+        <button class="btn" type="button" :disabled="loading" @click="refreshRevenue(true)">
+          <svg :class="{ spinning: loading }" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5M4 18v-5h5M18.5 9A7 7 0 0 0 6 6.5L4 11m16 2-2 4.5A7 7 0 0 1 5.5 15"/></svg>
+          {{ loading ? '刷新中…' : '刷新收益' }}
+        </button>
+        <span
+          class="account-status"
+          :class="{ connected: session.connected, reading: !revenueLoaded }"
+          role="status"
+          :title="accountConnectionTitle"
+          :aria-label="`闲鱼账号状态：${accountConnectionText}`"
+        >
+          <i class="account-status-dot"></i>{{ accountConnectionText }}
+        </span>
+      </div>
+    </header>
+
+    <p v-if="message" class="revenue-message" :class="{ error: messageType === 'error' }" role="status">
+      {{ message }}
+    </p>
+
+    <div v-if="campaigns.length" class="revenue-workspace">
+      <aside class="activity-ledger card" aria-label="活动收益账本">
+        <div class="activity-ledger-head">
+          <h2>活动收益账本</h2>
+          <span>{{ campaigns.length }}</span>
+        </div>
+        <div class="activity-ledger-list">
+          <div v-for="campaign in campaigns" :key="campaign.key" class="ledger-tree">
+            <div class="ledger-tree-row" :class="{ childActive: campaign.key === currentCampaign?.key && selectedSaleWindow !== 'all', expandable: campaign.revenue_batches.length > 1 }">
+              <button
+                class="ledger-campaign"
+                type="button"
+                :class="{ active: campaign.key === currentCampaign?.key && selectedSaleWindow === 'all' }"
+                :aria-pressed="campaign.key === currentCampaign?.key && selectedSaleWindow === 'all'"
+                @click="selectCampaign(campaign)"
+              >
+                <span class="ledger-copy">
+                  <strong>{{ campaign.title }}</strong>
+                  <small>{{ campaignDateLabel(campaign) }}</small>
+                </span>
+                <span class="ledger-value">
+                  <strong>{{ compactMoney(campaignRevenue(campaign).revenue_cents) }}</strong>
+                  <small>{{ campaignRevenue(campaign).successful_orders }} 笔成功订单</small>
+                </span>
+              </button>
+              <button
+                v-if="campaign.revenue_batches.length > 1"
+                class="ledger-expand"
+                type="button"
+                :aria-expanded="isCampaignExpanded(campaign.key)"
+                :aria-label="`${isCampaignExpanded(campaign.key) ? '收起' : '展开'} ${campaign.title} 的开抢时间`"
+                @click="toggleCampaignExpanded(campaign.key)"
+              >
+                <svg :class="{ expanded: isCampaignExpanded(campaign.key) }" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+              </button>
+            </div>
+            <div v-show="isCampaignExpanded(campaign.key)" class="ledger-batches">
+              <button
+                v-for="batch in campaignBatches(campaign)"
+                :key="batch.key"
+                type="button"
+                :class="{ active: campaign.key === currentCampaign?.key && selectedSaleWindow === String(batch.deadline) }"
+                :aria-pressed="campaign.key === currentCampaign?.key && selectedSaleWindow === String(batch.deadline)"
+                @click="selectCampaignBatch(campaign, batch)"
+              >
+                <span class="batch-dot"></span>
+                <span class="ledger-batch-copy"><strong>{{ formatTime(batch.deadline) }}</strong><small>开抢批次</small></span>
+                <span class="ledger-batch-value"><strong>{{ compactMoney(campaignRevenue(batch).revenue_cents) }}</strong><small>{{ campaignRevenue(batch).successful_orders }} 笔</small></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      <main v-if="currentCampaign" class="revenue-main">
+        <article class="current-campaign card">
+          <div class="campaign-copy">
+            <div class="campaign-meta">
+              <span class="accounting-state" :class="campaignAccountingState(currentCampaignView)"><i></i>{{ campaignAccountingLabel(currentCampaignView) }}</span>
+              <span>{{ campaignDateLabel(currentCampaignView) }}</span>
+              <span v-if="currentCampaign.projectId">项目 #{{ currentCampaign.projectId }}</span>
+            </div>
+            <h2>{{ currentCampaign.title }}</h2>
+          </div>
+          <div class="campaign-total">
+            <small>{{ selectedSaleWindow === 'all' ? '活动总收益' : '本批次收益' }}</small>
+            <strong>{{ formatMoney(currentSummary.revenue_cents) }}</strong>
+            <span>{{ currentSummary.successful_orders }} 笔成功票务订单</span>
+          </div>
+          <div class="campaign-foot">
+            <span><i class="check">✓</i>{{ currentSummary.verified_orders }} 笔金额已核对</span>
+            <span
+              v-if="currentSummary.stale_orders"
+              class="pending-copy"
+              :title="staleRevenueOrderDetails"
+              :aria-label="staleRevenueOrderDetails"
+            >
+              {{ currentSummary.stale_orders }} 笔缓存金额待刷新<span v-if="staleRevenueOwnerBreakdown">（{{ staleRevenueOwnerBreakdown }}）</span>
+            </span>
+            <span
+              v-if="currentSummary.unpriced_orders"
+              class="missing-copy"
+              :title="unpricedRevenueOrderDetails"
+              :aria-label="unpricedRevenueOrderDetails"
+            >
+              {{ currentSummary.unpriced_orders }} 笔尚未取得金额<span v-if="unpricedRevenueOwnerBreakdown">（{{ unpricedRevenueOwnerBreakdown }}）</span>
+            </span>
+            <span>{{ managers.length }} 位参与代理</span>
+            <span class="average-copy">平均每笔票务订单 {{ averageOrderRevenue }}</span>
+          </div>
+        </article>
+
+        <section class="analytics-layout" aria-label="收益统计分析">
+          <article class="card primary-chart-card">
+            <div class="chart-head">
+              <div>
+                <p class="eyebrow">{{ auth.canViewTeam.value ? 'Revenue by agent' : 'Revenue by order' }}</p>
+                <h2>{{ auth.canViewTeam.value ? `${currentScopeName}代理收益对比` : '我的订单收益分布' }}</h2>
+                <p>{{ auth.canViewTeam.value ? `点击柱形查看代理在${currentScopeName}的逐笔订单` : '每根柱形代表一笔已关联的闲鱼订单' }}</p>
+              </div>
+              <div class="headline-metric">
+                <small>{{ selectedSaleWindow === 'all' ? '活动总收益' : '本批次收益' }}</small>
+                <strong>{{ compactMoney(currentSummary.revenue_cents) }}</strong>
+              </div>
+            </div>
+            <div class="vertical-chart" :style="{ '--columns': Math.max(primaryChartItems.length, 1) }">
+              <div class="chart-grid" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+              <button
+                v-for="item in primaryChartItems"
+                :key="item.id"
+                type="button"
+                class="column-item"
+                :class="{ active: item.id === selectedOwnerId && auth.canViewTeam.value }"
+                :aria-label="`${item.label}，收益 ${formatMoney(item.value)}`"
+                @click="selectChartItem(item)"
+              >
+                <span class="column-value">{{ compactMoney(item.value) }}</span>
+                <span class="column-track"><i :style="{ height: barHeight(item.value, primaryChartMax), background: item.color }"></i></span>
+                <strong>{{ item.label }}</strong>
+                <small>{{ item.note }}</small>
+              </button>
+              <div v-if="!primaryChartItems.length" class="chart-empty">当前{{ selectedSaleWindow === 'all' ? '活动' : '批次' }}暂无可绘制的收益</div>
+            </div>
+            <footer class="chart-legend">
+              <span><i :style="{ background: selectedManager?.color || managerPalette[0] }"></i>{{ auth.canViewTeam.value ? '柱形颜色对应代理' : '订单金额' }}</span>
+            </footer>
+          </article>
+
+          <aside class="card manager-focus-panel">
+            <div class="manager-focus-head">
+              <span class="avatar" :style="avatarStyle(selectedManager)">{{ ownerInitial(selectedManager) }}</span>
+              <div>
+                <p class="eyebrow">Selected agent</p>
+                <h2>{{ selectedManager?.name || '暂无代理' }}</h2>
+                <p>{{ currentCampaign.title }} · 当前{{ selectedSaleWindow === 'all' ? '活动' : '开抢批次' }}数据</p>
+              </div>
+              <span v-if="selectedManager" class="manager-rank">收益排名 #{{ selectedManager.rank }}</span>
+            </div>
+            <div class="focus-metrics">
+              <article>
+                <small>{{ currentScopeName }}收益</small>
+                <strong>{{ formatMoney(selectedManager?.revenue_cents) }}</strong>
+                <p>贡献 {{ contributionText(selectedManager) }}</p>
+              </article>
+              <article>
+                <small>成功票务订单</small>
+                <strong>{{ selectedManager?.successful_orders || 0 }}<em> 笔</em></strong>
+                <p>{{ selectedManager?.rows.length || 0 }} 笔闲鱼订单</p>
+              </article>
+            </div>
+            <div class="focus-chart-head">
+              <div>
+                <p class="eyebrow">Revenue by campaign</p>
+                <h3>{{ selectedManager?.name || '代理' }} · 各活动收益</h3>
+              </div>
+              <span class="manager-pill"><i :style="{ background: selectedManager?.color || managerPalette[0] }"></i>{{ selectedManager?.name || '未选择' }}</span>
+            </div>
+            <div class="vertical-chart compact" :style="{ '--columns': Math.max(managerActivityItems.length, 1) }">
+              <div class="chart-grid" aria-hidden="true"><i></i><i></i><i></i></div>
+              <button
+                v-for="item in managerActivityItems"
+                :key="item.id"
+                type="button"
+                class="column-item"
+                :class="{ active: item.id === currentCampaign.key }"
+                :aria-label="`${item.label}，收益 ${formatMoney(item.value)}`"
+                @click="selectCampaign(item.id)"
+              >
+                <span class="column-value">{{ compactMoney(item.value) }}</span>
+                <span class="column-track"><i :style="{ height: barHeight(item.value, managerActivityMax), background: item.color }"></i></span>
+                <strong>{{ item.label }}</strong>
+                <small>{{ item.note }}</small>
+              </button>
+            </div>
+          </aside>
+        </section>
+
+        <article class="card reconciliation-card">
+          <div class="section-head">
+            <div>
+              <p class="eyebrow">Agent ledger</p>
+              <h2>{{ auth.canViewTeam.value ? '按代理查看订单收益' : '我的订单收益' }}</h2>
+              <p>{{ currentCampaign.title }} · 点选代理后查看{{ currentScopeName }}的具体订单</p>
+            </div>
+            <span v-if="auth.canViewTeam.value" class="admin-count">当前 {{ managers.length }} 位代理</span>
+          </div>
+
+          <div class="manager-mosaic">
+            <button
+              v-for="manager in visibleManagers"
+              :key="manager.id"
+              type="button"
+              class="manager-card"
+              :class="{ active: manager.id === selectedOwnerId }"
+              @click="selectedOwnerId = manager.id"
+            >
+              <span class="avatar" :style="avatarStyle(manager)">{{ ownerInitial(manager) }}</span>
+              <span class="manager-copy">
+                <small>收益排名 #{{ manager.rank }}</small>
+                <strong>{{ manager.name }}</strong>
+                <em>{{ manager.successful_orders }} 笔成功票务订单</em>
+              </span>
+              <span class="manager-revenue">
+                <strong>{{ formatMoney(manager.revenue_cents) }}</strong>
+                <small>贡献 {{ contributionText(manager) }}</small>
+              </span>
+              <i class="manager-progress"><em :style="{ width: managerProgress(manager), background: manager.color }"></em></i>
+            </button>
+          </div>
+
+          <section class="orders-section">
+            <div class="orders-head">
+              <div class="orders-owner">
+                <span class="avatar small" :style="avatarStyle(selectedManager)">{{ ownerInitial(selectedManager) }}</span>
+                <div>
+                  <h3>{{ selectedManager?.name || '代理' }}的订单明细</h3>
+                  <p>{{ selectedRows.length }} 笔闲鱼订单 · 合计 {{ formatMoney(selectedManager?.revenue_cents) }}</p>
+                </div>
+              </div>
+              <div class="order-tools">
+                <label class="order-search">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+                  <input v-model.trim="query" type="search" autocomplete="off" aria-label="搜索订单号或商品">
+                  <span v-if="!query" class="order-search-hint" aria-hidden="true">搜索订单号或商品</span>
+                </label>
+                <UiSelect v-model="priceState" :options="priceStateOptions" aria-label="筛选金额状态" :searchable="false" />
+              </div>
+            </div>
+
+            <div v-if="filteredSelectedRows.length" class="order-list" role="table" aria-label="代理订单收益明细">
+              <div class="order-list-head" role="row">
+                <span>序号</span><span>商品 / 活动</span><span>闲鱼订单号</span><span>成功票务订单</span><span>核对时间</span><span>订单收益</span><span>订单状态</span>
+              </div>
+              <article v-for="(row, index) in filteredSelectedRows" :key="row.key" class="order-strip" role="row">
+                <span class="order-seq" data-label="序号">{{ String(index + 1).padStart(2, '0') }}</span>
+                <span class="strip-product" data-label="商品 / 活动">
+                  <strong :title="row.price?.item_title || currentCampaign.title">{{ row.price?.item_title || currentCampaign.title }}</strong>
+                  <small>{{ selectedManager?.name || '代理' }}负责 · {{ row.ticket_count }} 张票</small>
+                </span>
+                <span class="strip-id" data-label="闲鱼订单号">
+                  <code v-if="row.xianyu_order_id" :title="row.xianyu_order_id">{{ row.xianyu_order_id }}</code><em v-else>未填写</em>
+                  <button
+                    v-if="row.xianyu_order_id"
+                    type="button"
+                    :class="{ copied: copiedOrderId === String(row.xianyu_order_id) }"
+                    :aria-label="`复制闲鱼订单号 ${row.xianyu_order_id}`"
+                    @click="copyOrder(row.xianyu_order_id)"
+                  >{{ copiedOrderId === String(row.xianyu_order_id) ? '已复制' : '复制' }}</button>
+                </span>
+                <span class="strip-ticket" data-label="成功票务订单">
+                  <code v-for="orderId in row.bilibili_order_ids" :key="orderId">{{ orderId }}</code>
+                </span>
+                <span class="strip-time" data-label="核对时间">{{ formatTime(row.price?.queried_at || row.latest_at) }}</span>
+                <span class="strip-income" data-label="订单收益">
+                  <span class="income-value">
+                    <strong>{{ hasAmount(row) ? formatMoney(row.price.amount_cents) : '—' }}</strong>
+                    <em v-if="row.price?.amount_source === 'manual'">实际</em>
+                  </span>
+                  <button
+                    v-if="row.xianyu_order_id && (canReportRow(row) || row.price?.actual_report)"
+                    type="button"
+                    class="income-report-button"
+                    :aria-label="`${row.price?.actual_report ? '查看或修改' : '上报'}订单 ${row.xianyu_order_id} 的实际金额`"
+                    @pointerenter="preloadExistingEvidence(row)"
+                    @focus="preloadExistingEvidence(row)"
+                    @click="openActualRevenueReport(row, $event.currentTarget)"
+                  >
+                    {{ canReportRow(row) ? (row.price?.actual_report ? '凭证 / 修改' : '上报') : '查看凭证' }}
+                  </button>
+                </span>
+                <span class="order-status" :class="orderStatusFor(row)" data-label="订单状态"><i></i>{{ orderStatusLabel(row) }}</span>
+              </article>
+            </div>
+            <div v-else class="revenue-empty">
+              <b>{{ selectedRows.length ? '没有符合筛选条件的订单' : `该代理在${currentScopeName}暂无成功订单` }}</b>
+              <p>{{ selectedRows.length ? '请调整搜索词或金额状态。' : '成功订单产生后会自动出现在这里。' }}</p>
+            </div>
+          </section>
+
+          <footer class="reconciliation-foot">
+            <span>收益来自当前权限范围内的真实成功订单，查询失败不会计入收益</span>
+            <strong>当前代理合计 {{ formatMoney(selectedManager?.revenue_cents) }}</strong>
+          </footer>
+        </article>
+      </main>
+    </div>
+
+    <article v-else class="card revenue-empty page-empty">
+      <b>{{ loading ? '正在读取活动与订单' : '暂时没有可统计的成功订单' }}</b>
+      <p>审计记录中出现带真实票务订单号的成功结果后，会自动按活动汇总到这里。</p>
+    </article>
+
+    <Transition name="actual-revenue">
+      <form
+        v-if="actualRevenueTarget"
+        class="actual-revenue-drawer"
+        role="complementary"
+        :class="`side-${actualRevenueDrawerSide}`"
+        ref="actualRevenueDrawer"
+        aria-labelledby="actual-revenue-title"
+        novalidate
+        @submit.prevent="submitActualRevenueReport"
+      >
+        <header class="actual-revenue-head">
+          <div>
+            <p class="eyebrow">Manual revenue report</p>
+            <h2 id="actual-revenue-title">{{ actualReportReadOnly ? '查看实际金额凭证' : '上报实际金额' }}</h2>
+            <p>闲鱼订单 {{ actualRevenueTarget.xianyu_order_id }}</p>
+          </div>
+          <div class="actual-revenue-head-actions">
+            <span v-if="actualRevenueTarget.price?.actual_report" class="reported-badge">已人工上报</span>
+            <button ref="actualRevenueCloseButton" class="drawer-close" type="button" aria-label="关闭实际金额上报" :disabled="actualReportSaving" @click="closeActualRevenueReport"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+          </div>
+        </header>
+
+        <div class="actual-revenue-body">
+          <div class="amount-compare">
+          <article>
+            <small>闲鱼订单金额</small>
+            <strong>{{ platformAmountLabel(actualRevenueTarget) }}</strong>
+          </article>
+          <i aria-hidden="true">→</i>
+          <article class="actual">
+            <small>当前统计金额</small>
+            <strong>{{ hasAmount(actualRevenueTarget) ? formatMoney(actualRevenueTarget.price.amount_cents) : '待上报' }}</strong>
+          </article>
+          </div>
+
+        <label class="actual-field">
+          <span>实际收益金额 <b>*</b></span>
+          <span class="money-input">
+            <i>¥</i>
+            <input
+              v-model.trim="actualAmountDraft"
+              type="number"
+              inputmode="decimal"
+              min="0"
+              max="10000000"
+              step="0.01"
+              placeholder="0.00"
+              required
+              :disabled="actualReportReadOnly"
+              @blur="validateActualAmount"
+            >
+          </span>
+          <small>收益汇总和柱状图将优先使用此金额，闲鱼原金额仍会保留。</small>
+          <em v-if="actualAmountError" class="field-error" role="alert">{{ actualAmountError }}</em>
+        </label>
+
+        <div class="actual-field">
+          <span>图片凭证 <b>*</b></span>
+          <div v-if="evidencePreview" class="evidence-preview-shell">
+            <button
+              type="button"
+              class="evidence-preview-button"
+              aria-label="放大查看图片凭证"
+              @click="openEvidenceLightbox($event.currentTarget)"
+            >
+              <img :src="evidencePreview" :alt="evidenceName || '实际金额凭证预览'">
+              <span>点击放大查看</span>
+            </button>
+            <label v-if="!actualReportReadOnly" class="evidence-replace-button">
+              <input
+                ref="evidenceInput"
+                type="file"
+                accept="image/jpeg,image/png,image/webp"
+                @change="selectEvidenceImage"
+              >
+              更换图片
+            </label>
+          </div>
+          <label v-else class="evidence-uploader" :class="{ loading: evidenceLoading, readonly: actualReportReadOnly }">
+            <input
+              ref="evidenceInput"
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              :disabled="actualReportReadOnly"
+              @change="selectEvidenceImage"
+            >
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5"/></svg>
+            <strong>{{ evidenceLoading ? '正在读取凭证' : '选择图片凭证' }}</strong>
+            <small>JPG、PNG 或 WebP，最大 5MB</small>
+          </label>
+          <div v-if="evidencePreview" class="evidence-meta">
+            <span>{{ evidenceName || '已上传图片凭证' }}</span>
+            <button v-if="!actualReportReadOnly" type="button" @click="clearEvidenceImage">清除图片</button>
+          </div>
+          <em v-if="evidenceError" class="field-error" role="alert">{{ evidenceError }}</em>
+        </div>
+
+        <label class="actual-field">
+          <span>差异说明 <small>选填</small></span>
+          <textarea v-model.trim="actualNoteDraft" maxlength="200" rows="3" placeholder="例如：部分退款、平台服务费或双方协商调整" :disabled="actualReportReadOnly"></textarea>
+          <small class="note-count">{{ actualNoteDraft.length }}/200</small>
+        </label>
+
+        <aside v-if="actualRevenueTarget.price?.actual_report" class="report-history-note">
+          <strong>当前记录</strong>
+          <span>{{ actualRevenueTarget.price.actual_report.reporter_name }} · {{ formatTime(actualRevenueTarget.price.actual_report.reported_at) }}</span>
+        </aside>
+
+          <p v-if="actualReportError" class="actual-report-error" role="alert">{{ actualReportError }}</p>
+        </div>
+        <footer class="actual-revenue-actions">
+          <button
+            v-if="actualRevenueTarget.price?.actual_report && !actualReportReadOnly"
+            class="btn danger remove-report-button"
+            type="button"
+            :disabled="actualReportSaving"
+            @click="removeActualRevenueReport"
+          >{{ actualReportSaving ? '正在处理...' : '移除上报' }}</button>
+          <button class="btn" type="button" :disabled="actualReportSaving" @click="closeActualRevenueReport">{{ actualReportReadOnly ? '关闭' : '取消' }}</button>
+          <button v-if="!actualReportReadOnly" class="btn primary" type="submit" :disabled="actualReportSaving">
+            {{ actualReportSaving ? '正在提交...' : (actualRevenueTarget.price?.actual_report ? '保存新记录' : '确认上报') }}
+          </button>
+        </footer>
+      </form>
+    </Transition>
+
+    <Transition name="evidence-drawer">
+      <aside v-if="evidenceLightboxOpen && evidencePreview" class="evidence-drawer" role="complementary" :class="`side-${evidenceDrawerSide}`" ref="evidenceDrawer" aria-labelledby="evidence-drawer-title">
+        <header class="evidence-drawer-head">
+          <div><p class="eyebrow">Evidence preview</p><h2 id="evidence-drawer-title">图片凭证</h2><span>{{ evidenceName || '实际金额凭证' }}</span></div>
+          <button ref="evidenceLightbox" type="button" class="drawer-close" aria-label="关闭图片预览" @click="closeEvidenceLightbox"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button>
+        </header>
+        <div class="evidence-drawer-body"><img :src="evidencePreview" :alt="evidenceName || '实际金额凭证大图'"></div>
+      </aside>
+    </Transition>
+  </section>
+</template>
+
+<script setup>
+import BusinessSwitch from './BusinessSwitch.vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, ref, watch } from 'vue'
+import { api } from '../api'
+import { useAdminAuth } from '../auth'
+import { confirmAction } from '../uiDialog.js'
+import { drawerSideFromTrigger, pointerIsOutsideDrawer } from '../drawerInteraction.js'
+import { createEvidencePreviewCache } from '../evidencePreviewCache.js'
+import { useSchedulerStore } from '../stores/scheduler'
+import UiSelect from './UiSelect.vue'
+import {
+  attachRevenueCampaignPrices,
+  buildRevenueCampaigns,
+  revenueOrderStatus,
+  revenuePriceState,
+  revenueSummary,
+} from '../revenueOrders.js'
+
+const props = defineProps({
+  dataOverride: { type: Object, default: null },
+  dataReady: { type: Boolean, default: true },
+  refreshOverride: { type: Function, default: null },
+  cppRevenue: { type: Boolean, default: false },
+})
+
+const auth = useAdminAuth()
+const store = useSchedulerStore()
+const loading = ref(false)
+const refreshing = ref(false)
+const message = ref('')
+const messageType = ref('info')
+const selectedCampaignKey = ref('')
+const selectedSaleWindow = ref('all')
+const expandedCampaignKey = ref('')
+const selectedOwnerId = ref('')
+const query = ref('')
+const priceState = ref('all')
+const priceStateOptions = [
+  { value: 'all', label: '全部核对状态' },
+  { value: 'priced', label: '已核对' },
+  { value: 'stale', label: '缓存待刷新' },
+  { value: 'error', label: '查询失败' },
+  { value: 'pending', label: '待核对' },
+  { value: 'missing', label: '缺少订单号' },
+]
+const copiedOrderId = ref('')
+const actualRevenueTarget = ref(null)
+const actualRevenueDrawer = ref(null)
+const actualRevenueCloseButton = ref(null)
+const actualRevenueDrawerSide = ref('right')
+let actualRevenueReturnFocus = null
+const actualAmountDraft = ref('')
+const actualNoteDraft = ref('')
+const actualAmountError = ref('')
+const actualReportError = ref('')
+const actualReportSaving = ref(false)
+const evidenceInput = ref(null)
+const evidencePreview = ref('')
+const evidenceDataUrl = ref('')
+const evidenceName = ref('')
+const evidenceError = ref('')
+const evidenceLoading = ref(false)
+const evidenceReportId = ref(0)
+const evidenceLightboxOpen = ref(false)
+const evidenceDrawer = ref(null)
+const evidenceLightbox = ref(null)
+const evidenceDrawerSide = ref('right')
+let evidenceDrawerReturnFocus = null
+const evidenceCache = createEvidencePreviewCache()
+const actualReportReadOnly = computed(() => Boolean(actualRevenueTarget.value && !canReportRow()))
+
+const managerPalette = ['#3561db', '#12a39a', '#7a61dd', '#db922c', '#db5d73', '#5589c7', '#8b6c4a', '#4f9b64']
+
+const sourceAuditResults = computed(() => props.dataOverride?.auditResults ?? store.auditResults)
+const sourceAuditApplications = computed(() => props.dataOverride?.auditApplications ?? store.auditApplications)
+const baseCampaigns = computed(() => buildRevenueCampaigns(sourceAuditResults.value, sourceAuditApplications.value))
+// 活动聚合同时包含订单行；复用这份结果，避免首屏对同一审计快照重复合并和分组。
+const baseRows = computed(() => baseCampaigns.value.flatMap(campaign => campaign.revenue_rows || []))
+const prices = computed(() => props.dataOverride?.revenuePrices ?? store.revenuePrices)
+const session = computed(() => props.dataOverride?.revenueSession ?? store.revenueSession)
+const revenueLoaded = computed(() => props.dataOverride ? props.dataReady : store.revenueLoaded)
+const campaigns = computed(() => attachRevenueCampaignPrices(baseCampaigns.value, prices.value))
+const currentCampaign = computed(() => campaigns.value.find(item => item.key === selectedCampaignKey.value) || campaigns.value[0] || null)
+const currentBatch = computed(() => {
+  if (selectedSaleWindow.value === 'all') return null
+  return currentCampaign.value?.revenue_batches?.find(batch => String(batch.deadline) === selectedSaleWindow.value) || null
+})
+const currentCampaignView = computed(() => {
+  if (!currentCampaign.value) return null
+  if (!currentBatch.value) return currentCampaign.value
+  return {
+    ...currentCampaign.value,
+    deadline: currentBatch.value.deadline,
+    saleWindows: [currentBatch.value.deadline],
+    saleWindowCount: 1,
+    revenue_rows: currentBatch.value.revenue_rows,
+  }
+})
+const currentRows = computed(() => currentCampaignView.value?.revenue_rows || [])
+const currentScopeName = computed(() => selectedSaleWindow.value === 'all' ? '本活动' : '本批次')
+const currentSummary = computed(() => revenueSummary(currentRows.value))
+const staleRevenueRows = computed(() => currentRows.value.filter(row => revenuePriceState(row) === 'stale'))
+const unpricedRevenueRows = computed(() => currentRows.value.filter(row => !['priced', 'stale'].includes(revenuePriceState(row))))
+
+function ownerDisplayName(owner) {
+  const ownerId = String(owner?.id ?? '')
+  const currentUser = auth.state.user
+  if (ownerId && ownerId === String(currentUser?.id ?? '')) {
+    const currentUsername = String(currentUser?.username ?? '').trim()
+    if (currentUsername) return currentUsername
+  }
+  const directoryUser = store.adminUsers.find(user => String(user.id) === ownerId)
+  return String(directoryUser?.username || owner?.name || (ownerId ? `代理 #${ownerId}` : '代理')).trim()
+}
+
+function revenueOwnerBreakdown(rows) {
+  const counts = new Map()
+  for (const row of rows) {
+    const owner = row.owners?.[0]
+    const name = owner ? ownerDisplayName(owner) : '未归属代理'
+    counts.set(name, (counts.get(name) || 0) + 1)
+  }
+  return [...counts.entries()].map(([name, count]) => `${name} ${count} 笔`).join('、')
+}
+
+function revenueOrderDetails(label, rows) {
+  const orders = rows.map(row => {
+    const owner = row.owners?.[0]
+    return `${owner ? ownerDisplayName(owner) : '未归属代理'}：闲鱼订单 ${row.xianyu_order_id || '缺少订单号'}`
+  })
+  return [label, ...orders].join('\n')
+}
+
+const staleRevenueOwnerBreakdown = computed(() => revenueOwnerBreakdown(staleRevenueRows.value))
+const unpricedRevenueOwnerBreakdown = computed(() => revenueOwnerBreakdown(unpricedRevenueRows.value))
+const staleRevenueOrderDetails = computed(() => revenueOrderDetails('缓存金额待刷新明细', staleRevenueRows.value))
+const unpricedRevenueOrderDetails = computed(() => revenueOrderDetails('尚未取得金额明细', unpricedRevenueRows.value))
+
+const managers = computed(() => {
+  const groups = new Map()
+  for (const row of currentRows.value) {
+    for (const owner of row.owners || []) {
+      const id = String(owner.id)
+      if (!groups.has(id)) groups.set(id, { id, name: ownerDisplayName(owner), rows: [] })
+      groups.get(id).rows.push(row)
+    }
+  }
+  return [...groups.values()].map((manager, index) => {
+    const summary = revenueSummary(manager.rows)
+    return {
+      ...manager,
+      ...summary,
+      color: managerPalette[index % managerPalette.length],
+    }
+  }).sort((left, right) => right.revenue_cents - left.revenue_cents || right.successful_orders - left.successful_orders || left.name.localeCompare(right.name, 'zh-CN'))
+    .map((manager, index) => ({ ...manager, color: managerPalette[index % managerPalette.length], rank: index + 1 }))
+})
+
+const visibleManagers = computed(() => auth.canViewTeam.value ? managers.value : managers.value.slice(0, 1))
+const selectedManager = computed(() => managers.value.find(item => item.id === selectedOwnerId.value) || visibleManagers.value[0] || null)
+const selectedRows = computed(() => selectedManager.value?.rows || [])
+const filteredSelectedRows = computed(() => {
+  const keyword = query.value.toLowerCase()
+  return selectedRows.value.filter(row => {
+    if (priceState.value !== 'all' && revenuePriceState(row) !== priceState.value) return false
+    if (!keyword) return true
+    return [
+      row.xianyu_order_id,
+      ...row.bilibili_order_ids,
+      row.price?.item_title,
+      currentCampaign.value?.title,
+    ].join(' ').toLowerCase().includes(keyword)
+  })
+})
+
+const primaryChartItems = computed(() => {
+  if (auth.canViewTeam.value) {
+    return managers.value.map(manager => ({
+      id: manager.id,
+      label: manager.name,
+      value: manager.revenue_cents,
+      color: manager.color,
+      note: contributionText(manager),
+      manager: true,
+    }))
+  }
+  return selectedRows.value.map((row, index) => ({
+    id: row.key,
+    label: `订单 ${index + 1}`,
+    value: hasAmount(row) ? Number(row.price.amount_cents) : 0,
+    color: selectedManager.value?.color || managerPalette[0],
+    note: formatShortDate(row.latest_at),
+    manager: false,
+  }))
+})
+const primaryChartMax = computed(() => Math.max(...primaryChartItems.value.map(item => item.value), 0))
+
+const managerActivityItems = computed(() => {
+  if (!selectedManager.value) return []
+  return campaigns.value.map(campaign => {
+    const rows = campaign.revenue_rows.filter(row => row.owners.some(owner => String(owner.id) === selectedManager.value.id))
+    return {
+      id: campaign.key,
+      label: shortCampaignTitle(campaign.title),
+      value: revenueSummary(rows).revenue_cents,
+      color: selectedManager.value.color,
+      note: formatShortDate(campaign.deadline || campaign.latestTs),
+    }
+  })
+})
+const managerActivityMax = computed(() => Math.max(...managerActivityItems.value.map(item => item.value), 0))
+const averageOrderRevenue = computed(() => currentSummary.value.successful_orders
+  ? formatMoney(Math.round(currentSummary.value.revenue_cents / currentSummary.value.successful_orders))
+  : '—')
+const freshnessText = computed(() => session.value.verified_at ? `数据更新于 ${formatClock(session.value.verified_at)}` : '等待首次核对')
+const accountConnectionText = computed(() => {
+  if (!revenueLoaded.value) return '读取中'
+  if (session.value.connected) return `${session.value.account_name || '账号'} 已连接`
+  return '未连接'
+})
+const accountConnectionTitle = computed(() => {
+  if (!revenueLoaded.value) return '正在读取闲鱼账号连接状态'
+  if (session.value.connected) return `闲鱼账号 ${session.value.account_name || '账号'} 已连接`
+  return '闲鱼账号未连接'
+})
+
+watch(campaigns, value => {
+  if (!value.some(item => item.key === selectedCampaignKey.value)) {
+    selectedCampaignKey.value = value[0]?.key || ''
+    selectedSaleWindow.value = 'all'
+    expandedCampaignKey.value = ''
+    return
+  }
+  if (
+    selectedSaleWindow.value !== 'all'
+    && !currentCampaign.value?.revenue_batches?.some(batch => String(batch.deadline) === selectedSaleWindow.value)
+  ) selectedSaleWindow.value = 'all'
+}, { immediate: true })
+
+watch(visibleManagers, value => {
+  if (!value.some(item => item.id === selectedOwnerId.value)) selectedOwnerId.value = value[0]?.id || ''
+}, { immediate: true })
+
+function campaignRevenue(campaign) {
+  return revenueSummary(campaign?.revenue_rows || [])
+}
+
+function isCampaignExpanded(key) {
+  return expandedCampaignKey.value === key
+}
+
+function toggleCampaignExpanded(key) {
+  expandedCampaignKey.value = isCampaignExpanded(key) ? '' : key
+}
+
+function campaignBatches(campaign) {
+  return [...(campaign?.revenue_batches || [])].sort((left, right) => right.deadline - left.deadline)
+}
+
+function selectCampaign(campaign) {
+  selectedCampaignKey.value = campaign.key
+  selectedSaleWindow.value = 'all'
+  expandedCampaignKey.value = campaign.revenue_batches.length > 1 ? campaign.key : ''
+  query.value = ''
+  priceState.value = 'all'
+}
+
+function selectCampaignBatch(campaign, batch) {
+  selectedCampaignKey.value = campaign.key
+  selectedSaleWindow.value = String(batch.deadline)
+  expandedCampaignKey.value = campaign.key
+  query.value = ''
+  priceState.value = 'all'
+}
+
+function selectChartItem(item) {
+  if (auth.canViewTeam.value && item.manager) selectedOwnerId.value = item.id
+}
+
+function contributionText(manager) {
+  if (!manager || !currentSummary.value.revenue_cents) return '0%'
+  return `${Math.round(manager.revenue_cents / currentSummary.value.revenue_cents * 100)}%`
+}
+
+function managerProgress(manager) {
+  const max = Math.max(...managers.value.map(item => item.revenue_cents), 0)
+  return max ? `${manager.revenue_cents / max * 100}%` : '0%'
+}
+
+function barHeight(value, max) {
+  if (!max || !value) return '4px'
+  return `${Math.max(8, Number(value) / Number(max) * 100)}%`
+}
+
+function ownerInitial(manager) {
+  return String(manager?.name || '管').slice(0, 1)
+}
+
+function avatarStyle(manager) {
+  const color = manager?.color || managerPalette[0]
+  return { color, background: `${color}18` }
+}
+
+function compactMoney(cents) {
+  const amount = Number(cents || 0) / 100
+  if (amount >= 10000) return `¥${(amount / 10000).toFixed(amount >= 100000 ? 1 : 2)}万`
+  return `¥${amount.toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+}
+
+function formatMoney(cents) {
+  return new Intl.NumberFormat('zh-CN', {
+    style: 'currency', currency: 'CNY', minimumFractionDigits: 2,
+  }).format(Number(cents || 0) / 100)
+}
+
+function dateParts(timestamp, options) {
+  if (!timestamp) return '时间待核对'
+  return new Intl.DateTimeFormat('zh-CN', {
+    timeZone: 'Asia/Shanghai', hour12: false, ...options,
+  }).format(new Date(Number(timestamp) * 1000))
+}
+
+function formatTime(timestamp) {
+  return dateParts(timestamp, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+}
+
+function formatShortDate(timestamp) {
+  return dateParts(timestamp, { month: '2-digit', day: '2-digit' })
+}
+
+function formatClock(timestamp) {
+  return dateParts(timestamp, { hour: '2-digit', minute: '2-digit' })
+}
+
+function campaignDateLabel(campaign) {
+  if (campaign.saleWindowCount > 1) return `${formatShortDate(campaign.saleWindows[0])} · ${campaign.saleWindowCount} 次开抢`
+  return formatTime(campaign.deadline || campaign.latestTs)
+}
+
+function shortCampaignTitle(title) {
+  const value = String(title || '活动')
+  return value.length > 6 ? `${value.slice(0, 6)}…` : value
+}
+
+function campaignAccountingState(campaign) {
+  if (props.cppRevenue) return campaignRevenue(campaign).pending_orders ? 'checking' : 'complete'
+  if (!session.value.connected) return 'waiting'
+  return campaignRevenue(campaign).pending_orders ? 'checking' : 'complete'
+}
+
+function campaignAccountingLabel(campaign) {
+  return { waiting: '待连接', checking: '核算中', complete: '核算完成' }[campaignAccountingState(campaign)]
+}
+
+function hasAmount(row) {
+  return Number.isFinite(Number(row?.price?.amount_cents))
+}
+
+function priceStateFor(row) {
+  return revenuePriceState(row)
+}
+
+function orderStatusFor(row) {
+  return revenueOrderStatus(row).key
+}
+
+function orderStatusLabel(row) {
+  return revenueOrderStatus(row).label
+}
+
+function platformAmountLabel(row) {
+  const platformCents = row?.price?.xianyu_amount_cents
+  if (platformCents !== null && platformCents !== undefined && Number.isFinite(Number(platformCents))) {
+    return formatMoney(platformCents)
+  }
+  if (row?.price?.amount_source !== 'manual' && hasAmount(row)) return formatMoney(row.price.amount_cents)
+  return row?.price?.error ? '查询失败' : '尚未核对'
+}
+
+function resetEvidenceDraft() {
+  evidenceLightboxOpen.value = false
+  evidenceDrawerReturnFocus = null
+  evidencePreview.value = ''
+  evidenceDataUrl.value = ''
+  evidenceName.value = ''
+  evidenceError.value = ''
+  evidenceLoading.value = false
+  evidenceReportId.value = 0
+  if (evidenceInput.value) evidenceInput.value.value = ''
+}
+
+function openEvidenceLightbox(trigger) {
+  if (!evidencePreview.value) return
+  evidenceDrawerReturnFocus = trigger || null
+  evidenceDrawerSide.value = drawerSideFromTrigger(evidenceDrawerReturnFocus)
+  evidenceLightboxOpen.value = true
+  nextTick(() => evidenceLightbox.value?.focus())
+}
+
+function closeEvidenceLightbox() {
+  const returnFocus = evidenceDrawerReturnFocus
+  evidenceLightboxOpen.value = false
+  evidenceDrawerReturnFocus = null
+  nextTick(() => returnFocus?.focus())
+}
+
+async function loadExistingEvidence(report) {
+  if (!report?.id) return
+  const reportId = Number(report.id)
+  evidenceLoading.value = true
+  evidenceReportId.value = reportId
+  evidenceName.value = report.evidence_name || '实际金额凭证'
+  try {
+    const previewUrl = await evidenceCache.load(
+      reportId,
+      () => api.xianyuActualRevenueEvidenceBlob(reportId),
+    )
+    if (evidenceReportId.value !== reportId) return
+    evidencePreview.value = previewUrl
+  } catch (error) {
+    if (evidenceReportId.value !== reportId) return
+    evidenceError.value = `凭证预览读取失败：${error.message || String(error)}`
+  } finally {
+    if (evidenceReportId.value === reportId) evidenceLoading.value = false
+  }
+}
+
+function preloadExistingEvidence(row) {
+  const reportId = Number(row?.price?.actual_report?.id || 0)
+  if (!reportId || evidenceCache.peek(reportId)) return
+  void evidenceCache.load(
+    reportId,
+    () => api.xianyuActualRevenueEvidenceBlob(reportId),
+  ).catch(() => {
+    // 预取失败不打扰当前操作；真正打开时仍会再次读取并展示错误。
+  })
+}
+
+function canReportRow() {
+  if (props.cppRevenue) return false
+  return auth.isSuperAdmin.value
+    || String(selectedManager.value?.id || '') === String(auth.state.user?.id || '')
+}
+
+function openActualRevenueReport(row, trigger) {
+  const report = row?.price?.actual_report
+  actualRevenueReturnFocus = trigger || null
+  actualRevenueDrawerSide.value = drawerSideFromTrigger(actualRevenueReturnFocus)
+  actualRevenueTarget.value = row
+  actualAmountDraft.value = hasAmount(row)
+    ? (Number(row.price.amount_cents) / 100).toFixed(2)
+    : ''
+  actualNoteDraft.value = report?.note || ''
+  actualAmountError.value = ''
+  actualReportError.value = ''
+  resetEvidenceDraft()
+  if (report) loadExistingEvidence(report)
+  nextTick(() => actualRevenueCloseButton.value?.focus())
+}
+
+function closeActualRevenueReport() {
+  if (actualReportSaving.value) return
+  const returnFocus = actualRevenueReturnFocus
+  actualRevenueTarget.value = null
+  actualRevenueReturnFocus = null
+  actualAmountDraft.value = ''
+  actualNoteDraft.value = ''
+  actualAmountError.value = ''
+  actualReportError.value = ''
+  resetEvidenceDraft()
+  nextTick(() => returnFocus?.focus())
+}
+
+function onRevenueKeydown(event) {
+  if (event.key !== 'Escape') return
+  if (evidenceLightboxOpen.value) closeEvidenceLightbox()
+  else if (actualRevenueTarget.value) closeActualRevenueReport()
+}
+
+function onRevenuePointerdown(event) {
+  if (evidenceLightboxOpen.value && pointerIsOutsideDrawer(event, evidenceDrawer.value, evidenceDrawerReturnFocus)) {
+    closeEvidenceLightbox()
+    return
+  }
+  if (actualRevenueTarget.value && pointerIsOutsideDrawer(event, actualRevenueDrawer.value, actualRevenueReturnFocus)) {
+    closeActualRevenueReport()
+  }
+}
+
+function validateActualAmount() {
+  const raw = String(actualAmountDraft.value ?? '').trim()
+  const amount = Number(raw)
+  if (!raw) actualAmountError.value = '请输入实际收益金额。'
+  else if (!Number.isFinite(amount) || amount < 0) actualAmountError.value = '请输入不小于 0 的有效金额。'
+  else if (amount > 10_000_000) actualAmountError.value = '实际金额不能超过 ¥10,000,000。'
+  else if (!/^\d+(?:\.\d{1,2})?$/.test(raw)) actualAmountError.value = '金额最多保留两位小数。'
+  else actualAmountError.value = ''
+  return !actualAmountError.value
+}
+
+function readEvidenceFile(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(String(reader.result || ''))
+    reader.onerror = () => reject(new Error('图片读取失败'))
+    reader.readAsDataURL(file)
+  })
+}
+
+async function selectEvidenceImage(event) {
+  const file = event.target.files?.[0]
+  if (!file) return
+  evidenceError.value = ''
+  if (!['image/jpeg', 'image/png', 'image/webp'].includes(file.type)) {
+    evidenceError.value = '仅支持 JPG、PNG 或 WebP 图片。'
+    event.target.value = ''
+    return
+  }
+  if (file.size > 5 * 1024 * 1024) {
+    evidenceError.value = '图片凭证不能超过 5MB。'
+    event.target.value = ''
+    return
+  }
+  evidenceLoading.value = true
+  try {
+    evidenceDataUrl.value = await readEvidenceFile(file)
+    evidencePreview.value = evidenceDataUrl.value
+    evidenceName.value = file.name || '实际金额凭证'
+    evidenceReportId.value = 0
+  } catch (error) {
+    evidenceError.value = error.message || String(error)
+  } finally {
+    evidenceLoading.value = false
+  }
+}
+
+function clearEvidenceImage() {
+  resetEvidenceDraft()
+  evidenceError.value = '请重新选择一张图片凭证。'
+}
+
+async function submitActualRevenueReport() {
+  if (actualReportReadOnly.value) return
+  if (!actualRevenueTarget.value || !validateActualAmount()) return
+  if (!evidenceDataUrl.value && !evidenceReportId.value) {
+    evidenceError.value = '请上传实际金额图片凭证。'
+    return
+  }
+  evidenceError.value = ''
+  actualReportError.value = ''
+  actualReportSaving.value = true
+  try {
+    const orderId = actualRevenueTarget.value.xianyu_order_id
+    const result = await api.xianyuActualRevenueReport(orderId, {
+      amount_yuan: actualAmountDraft.value,
+      evidence_data_url: evidenceDataUrl.value || undefined,
+      evidence_report_id: evidenceDataUrl.value ? undefined : evidenceReportId.value,
+      evidence_name: evidenceName.value,
+      note: actualNoteDraft.value,
+    })
+    replaceRevenuePrice(orderId, result.order)
+    message.value = `订单 ${orderId} 的实际金额已上报并纳入收益统计。`
+    messageType.value = 'info'
+    actualReportSaving.value = false
+    closeActualRevenueReport()
+  } catch (error) {
+    actualReportError.value = error.message || String(error)
+    actualReportSaving.value = false
+  }
+}
+
+function replaceRevenuePrice(orderId, order) {
+  let found = false
+  store.revenuePrices = store.revenuePrices.map(item => {
+    if (String(item.order_id) !== String(orderId)) return item
+    found = true
+    return order
+  })
+  if (!found) store.revenuePrices = [...store.revenuePrices, order]
+  store.revenueLoaded = true
+  store.revenueUpdatedAt = Date.now()
+  store.persistBusinessSnapshot()
+}
+
+async function removeActualRevenueReport() {
+  const orderId = actualRevenueTarget.value?.xianyu_order_id
+  if (!orderId || actualReportReadOnly.value || !actualRevenueTarget.value?.price?.actual_report) return
+  if (!await confirmAction(`确认移除订单 ${orderId} 的人工上报吗？移除后将恢复使用闲鱼订单金额。`, { title: '移除人工上报', confirmText: '确认移除' })) return
+  actualReportError.value = ''
+  actualReportSaving.value = true
+  try {
+    const result = await api.xianyuActualRevenueRemove(orderId)
+    replaceRevenuePrice(orderId, result.order)
+    message.value = `订单 ${orderId} 的人工上报已移除，收益已恢复使用闲鱼金额。`
+    messageType.value = 'info'
+    actualReportSaving.value = false
+    closeActualRevenueReport()
+  } catch (error) {
+    actualReportError.value = error.message || String(error)
+    actualReportSaving.value = false
+  }
+}
+
+async function copyOrder(value) {
+  try {
+    const text = String(value || '')
+    if (!text) throw new Error('empty order id')
+    copiedOrderId.value = ''
+    let copied = false
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text)
+        copied = true
+      } catch {
+        // 浏览器权限策略可能拒绝 Clipboard API，继续使用选择文本兼容方案。
+      }
+    }
+    if (!copied) {
+      const field = document.createElement('textarea')
+      field.value = text
+      field.setAttribute('readonly', '')
+      field.style.position = 'fixed'
+      field.style.left = '-9999px'
+      field.style.opacity = '0'
+      document.body.appendChild(field)
+      field.focus?.()
+      field.select()
+      field.setSelectionRange?.(0, field.value.length)
+      copied = document.execCommand('copy')
+      field.remove()
+    }
+    if (!copied) throw new Error('copy rejected')
+    copiedOrderId.value = text
+    message.value = '闲鱼订单号已复制。'
+    messageType.value = 'info'
+  } catch {
+    copiedOrderId.value = ''
+    message.value = '复制失败，请手动选择订单号。'
+    messageType.value = 'error'
+  }
+}
+
+async function queryOrderPrices(allOrderIds, force, cachedOnly = false) {
+  const batches = []
+  for (let start = 0; start < allOrderIds.length; start += 100) {
+    const orderIds = allOrderIds.slice(start, start + 100)
+    batches.push(cachedOnly
+      ? await api.xianyuOrderPrices(orderIds, force, true)
+      : await api.xianyuOrderPrices(orderIds, force))
+  }
+  return batches
+}
+
+async function refreshRevenue(force = false, { silent = false, cachedOnly = false, forceAudit = force } = {}) {
+  if (refreshing.value) return
+  refreshing.value = true
+  if (!silent) loading.value = true
+  if (!silent) message.value = ''
+  try {
+    if (props.refreshOverride) {
+      await props.refreshOverride()
+      return
+    }
+    await store.refreshAudit({ force: forceAudit })
+    const allOrderIds = [...new Set(baseRows.value.map(row => row.xianyu_order_id).filter(Boolean))]
+    const sessionResult = await api.xianyuSession()
+    const priceResults = allOrderIds.length ? await queryOrderPrices(allOrderIds, force, cachedOnly) : []
+    store.revenueSession = [...priceResults].reverse().find(result => result.session)?.session || sessionResult
+    store.revenuePrices = priceResults.flatMap(result => Array.isArray(result.orders) ? result.orders : [])
+    store.revenueLoaded = true
+    store.revenueUpdatedAt = Date.now()
+    store.persistBusinessSnapshot()
+  } catch (error) {
+    message.value = store.revenueLoaded
+      ? `后台刷新失败，正在继续显示上次核对的数据：${error.message || String(error)}`
+      : (error.message || String(error))
+    messageType.value = 'error'
+  } finally {
+    refreshing.value = false
+    if (!silent) loading.value = false
+  }
+}
+
+onMounted(async () => {
+  if (props.dataOverride) {
+    if (!props.dataReady) await refreshRevenue(false)
+    return
+  }
+  if (!revenueLoaded.value) {
+    try {
+      await store.ensureNavigationParts(['revenue'])
+    } catch {
+      // 合并首屏失败时继续使用原有分步降级路径。
+    }
+    if (!store.revenueLoaded) await refreshRevenue(false, { cachedOnly: true })
+  }
+
+})
+
+onActivated(() => {
+  document.addEventListener('keydown', onRevenueKeydown)
+  document.addEventListener('pointerdown', onRevenuePointerdown, true)
+})
+onDeactivated(() => {
+  document.removeEventListener('keydown', onRevenueKeydown)
+  document.removeEventListener('pointerdown', onRevenuePointerdown, true)
+})
+
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onRevenueKeydown)
+  document.removeEventListener('pointerdown', onRevenuePointerdown, true)
+  evidenceCache.clear()
+})
+</script>
+
+<style scoped>
+.revenue-page { min-width:0; font-size:14px; }
+.revenue-title { align-items:flex-end; margin-bottom:12px; }
+.revenue-title .eyebrow { margin-bottom:5px; }
+.title-line { display:flex; align-items:center; gap:11px; flex-wrap:wrap; }
+.revenue-title .title-line h1 { margin:0; font-size:30px; line-height:1.2; letter-spacing:-.02em; }
+.freshness { min-height:26px; padding:3px 9px; display:inline-flex; align-items:center; gap:6px; border:1px solid rgba(15,159,154,.18); border-radius:999px; color:var(--teal); background:rgba(15,159,154,.07); font-size:12px; font-weight:700; }
+.freshness i, .accounting-state i, .order-status i { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
+.freshness.pending { color:#b96d08; background:#fff6e8; }
+.title-actions { display:flex; align-items:center; gap:8px; }
+.title-actions .btn { min-height:40px; padding:8px 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid var(--border); border-radius:10px; color:var(--ink); background:rgba(255,255,255,.9); font-size:13px; text-decoration:none; }
+.title-actions svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.title-actions svg.spinning { animation:revenue-spin .8s linear infinite; }
+@keyframes revenue-spin { to { transform:rotate(360deg); } }
+.account-status { min-width:0; min-height:40px; padding:8px 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid rgba(185,109,8,.16); border-radius:10px; color:#a56609; background:rgba(255,247,231,.78); font-size:12px; font-weight:700; white-space:nowrap; }
+.account-status.connected { border-color:rgba(15,159,154,.16); color:var(--teal); background:rgba(234,249,248,.78); }
+.account-status.reading { color:var(--muted); background:rgba(255,255,255,.72); }
+.account-status-dot { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
+.revenue-message { margin-bottom:12px; padding:8px 11px; border-radius:10px; color:var(--blue); background:var(--soft-blue); font-size:12px; }
+.revenue-message.error { color:var(--danger); background:rgba(169,70,117,.08); }
+.revenue-workspace { display:grid; grid-template-columns:238px minmax(0,1fr); align-items:start; gap:14px; }
+.revenue-main { min-width:0; display:grid; gap:14px; }
+.revenue-main > .card, .activity-ledger { margin:0; }
+.activity-ledger { position:sticky; top:72px; padding:10px 8px 8px; border-radius:17px; }
+.activity-ledger-head { min-height:36px; padding:0 8px; display:flex; align-items:center; justify-content:space-between; }
+.activity-ledger-head h2 { color:#526078; font-size:12px; }
+.activity-ledger-head span, .admin-count { min-width:24px; min-height:24px; padding:3px 8px; display:grid; place-items:center; border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
+.activity-ledger-list { display:grid; gap:3px; }
+.ledger-tree:nth-child(even) > .ledger-tree-row:not(.childActive) .ledger-campaign:not(.active) { background:#f8fafc; }
+.ledger-tree-row { position:relative; border:1px solid transparent; border-radius:11px; }
+.ledger-tree-row.childActive { border-color:#d6e1ff; background:#f4f7ff; }
+.ledger-campaign { width:100%; min-height:72px; padding:7px 8px; display:block; border:1px solid transparent; border-radius:11px; background:transparent; text-align:left; }
+.ledger-tree-row.expandable .ledger-campaign { padding-right:42px; }
+.ledger-campaign:hover, .ledger-expand:hover, .ledger-batches button:hover { background:#f2f6fc; }
+.ledger-campaign.active { border-color:#c9d7ff; background:#edf3ff; }
+.ledger-expand { position:absolute; top:4px; right:2px; width:40px; height:44px; display:grid; place-items:center; border:0; border-radius:10px; color:#6b7890; background:transparent; }
+.ledger-expand svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform .18s ease; }
+.ledger-expand svg.expanded { transform:rotate(90deg); }
+.ledger-copy, .ledger-value { min-width:0; display:grid; gap:2px; }
+.ledger-copy strong { color:#27364f; font-size:12px; line-height:1.3; overflow-wrap:anywhere; }
+.ledger-copy small, .ledger-value small { color:#68778f; font-size:12px; line-height:1.25; white-space:nowrap; }
+.ledger-value { margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px; }
+.ledger-value strong { color:var(--blue); font-size:12px; white-space:nowrap; }
+.ledger-batches { position:relative; margin:2px 7px 6px 18px; padding-left:14px; display:grid; gap:3px; }
+.ledger-batches::before { content:""; position:absolute; top:0; bottom:0; left:4px; width:1px; background:#d8e2f5; }
+.ledger-batches button { width:100%; min-height:54px; padding:6px 8px; display:grid; grid-template-columns:12px minmax(0,1fr) auto; align-items:center; gap:7px; border:1px solid transparent; border-radius:10px; background:transparent; text-align:left; }
+.ledger-batches button.active { border-color:#d3dfff; background:#edf3ff; }
+.batch-dot { position:relative; z-index:1; width:8px; height:8px; border:2px solid #fff; border-radius:50%; background:#6f8ee9; box-shadow:0 0 0 2px #dfe8ff; }
+.ledger-batch-copy { min-width:0; display:grid; gap:2px; }
+.ledger-batch-copy strong { color:#4f5f79; font-size:12px; line-height:1.35; white-space:nowrap; }
+.ledger-batch-copy small, .ledger-batch-value small { color:#8591a5; font-size:12px; line-height:1.25; }
+.ledger-batch-value { display:grid; justify-items:end; gap:2px; }
+.ledger-batch-value strong { color:#315bd8; font-size:12px; white-space:nowrap; }
+.ledger-tree button:focus-visible { outline:3px solid rgba(49,91,216,.24); outline-offset:1px; }
+.current-campaign { position:relative; min-height:238px; padding:28px 30px 58px; display:flex; align-items:center; justify-content:space-between; gap:26px; overflow:hidden; border-color:rgba(211,222,238,.88); background:linear-gradient(125deg,rgba(255,255,255,.98),rgba(237,244,255,.94)); }
+.current-campaign::after { content:""; position:absolute; top:-150px; right:12%; width:360px; height:360px; border:1px solid rgba(49,91,216,.08); border-radius:50%; box-shadow:0 0 0 40px rgba(49,91,216,.025),0 0 0 80px rgba(49,91,216,.016); pointer-events:none; }
+.campaign-copy, .campaign-total { position:relative; z-index:1; }
+.campaign-meta { display:flex; align-items:center; flex-wrap:wrap; gap:8px 11px; color:#5f6e85; font-size:12px; font-weight:620; }
+.campaign-meta > span:not(:first-child) { padding-left:11px; border-left:1px solid var(--border); }
+.accounting-state { min-height:28px; padding:4px 10px; display:inline-flex; align-items:center; gap:6px; border-radius:999px; color:var(--teal); background:#e9f8f5; font-weight:800; }
+.accounting-state.checking { color:#b96d08; background:#fff5e5; }
+.accounting-state.waiting { color:var(--subtle); background:#f0f3f7; }
+.campaign-copy h2 { max-width:670px; margin:15px 0 7px; font-size:clamp(25px,2.5vw,36px); line-height:1.2; letter-spacing:-.04em; }
+.campaign-total { min-width:220px; padding:12px 0 12px 24px; border-left:1px solid rgba(49,91,216,.18); text-align:right; }
+.campaign-total small, .campaign-total span { display:block; color:#607087; font-size:12px; line-height:1.5; }
+.campaign-total small { font-weight:700; }
+.campaign-total strong { margin:6px 0 7px; display:block; color:#234cbc; font-size:31px; font-variant-numeric:tabular-nums; letter-spacing:-.03em; }
+.campaign-foot { position:absolute; left:0; right:0; bottom:0; min-height:48px; padding:8px 30px; display:flex; align-items:center; flex-wrap:wrap; gap:7px 24px; border-top:1px solid rgba(211,222,238,.9); color:#5f6d83; background:rgba(255,255,255,.58); font-size:12px; font-weight:620; }
+.campaign-foot span { display:flex; align-items:center; gap:6px; }
+.campaign-foot .check { width:18px; height:18px; display:grid; place-items:center; border-radius:50%; color:var(--teal); background:#e8f8f4; font-style:normal; font-weight:850; }
+.campaign-foot .pending-copy { color:#a56609; }
+.campaign-foot .pending-copy > span { display:inline; }
+.campaign-foot .missing-copy { color:var(--danger); }
+.analytics-layout { display:grid; grid-template-columns:minmax(520px,1.25fr) minmax(350px,.85fr); gap:14px; }
+.primary-chart-card, .manager-focus-panel { min-width:0; min-height:520px; margin:0; padding:20px 20px 14px; }
+.chart-head { min-height:72px; display:flex; justify-content:space-between; gap:18px; }
+.chart-head h2, .section-head h2 { margin:4px 0 3px; font-size:18px; }
+.chart-head p:last-child, .section-head p:last-child { color:#69778e; font-size:12px; line-height:1.5; }
+.headline-metric { min-width:120px; text-align:right; }
+.headline-metric small { display:block; color:#68768d; font-size:12px; font-weight:700; }
+.headline-metric strong { display:block; margin-top:5px; font-size:20px; }
+.vertical-chart { position:relative; height:374px; padding:20px 8px 44px; display:grid; grid-template-columns:repeat(var(--columns),minmax(0,1fr)); gap:clamp(6px,1.2vw,18px); }
+.vertical-chart.compact { height:270px; padding:18px 2px 40px; gap:8px; }
+.chart-grid { position:absolute; inset:32px 7px 64px; display:grid; align-content:space-between; pointer-events:none; }
+.chart-grid i { height:1px; background:#e8edf4; }
+.vertical-chart.compact .chart-grid { inset:30px 2px 56px; }
+.column-item { position:relative; z-index:1; min-width:0; height:100%; padding:0; display:grid; grid-template-rows:22px minmax(0,1fr) 22px 15px; justify-items:center; border:0; background:transparent; }
+.column-value { align-self:end; max-width:100%; padding:2px 5px; overflow:hidden; border:1px solid transparent; border-radius:6px; color:#56647a; background:rgba(255,255,255,.84); font-size:12px; font-weight:760; text-overflow:ellipsis; white-space:nowrap; }
+.column-item:hover .column-value, .column-item.active .column-value { border-color:rgba(49,91,216,.16); color:#234cbc; background:var(--soft-blue); }
+.column-track { width:100%; max-width:60px; height:100%; display:flex; align-items:flex-end; justify-content:center; border-radius:8px 8px 3px 3px; }
+.column-track i { width:58%; min-width:17px; min-height:4px; display:block; border-radius:8px 8px 3px 3px; opacity:.82; box-shadow:0 8px 18px rgba(36,87,214,.12); transition:height .25s ease,opacity .18s ease; }
+.column-item.active .column-track { background:rgba(49,91,216,.035); }
+.column-item:hover .column-track i, .column-item.active .column-track i { opacity:1; }
+.column-item > strong { align-self:end; max-width:100%; overflow:hidden; color:#48556c; font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
+.column-item > small { color:#748198; font-size:12px; white-space:nowrap; }
+.vertical-chart.compact .column-track { max-width:46px; }
+.vertical-chart.compact .column-value { padding-inline:3px; font-size:12px; }
+.vertical-chart.compact .column-item > strong { font-size:12px; }
+.chart-empty { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); font-size:12px; }
+.chart-legend { min-height:31px; padding-top:9px; display:flex; align-items:center; justify-content:space-between; border-top:1px dashed var(--border); color:#66748a; font-size:12px; }
+.chart-legend span { display:flex; align-items:center; gap:6px; }
+.chart-legend span i, .manager-pill i { width:6px; height:6px; border-radius:50%; }
+.chart-legend small { color:var(--subtle); }
+.manager-focus-head { min-height:66px; display:grid; grid-template-columns:auto minmax(0,1fr) auto; align-items:center; gap:10px; }
+.avatar { width:41px; height:41px; display:grid; place-items:center; border-radius:12px; font-size:13px; font-weight:800; }
+.manager-focus-head h2 { margin:3px 0 1px; font-size:18px; }
+.manager-focus-head p:last-child { color:#68768d; font-size:12px; }
+.manager-rank { padding:4px 8px; border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
+.focus-metrics { margin:9px 0 14px; display:grid; grid-template-columns:1.2fr .8fr; gap:8px; }
+.focus-metrics article { min-width:0; min-height:91px; padding:12px; display:grid; align-content:center; border:1px solid var(--border); border-radius:12px; background:#f8fafd; }
+.focus-metrics article:first-child { border-color:rgba(49,91,216,.18); background:linear-gradient(145deg,var(--soft-blue),#fff); }
+.focus-metrics small { color:#68768d; font-size:12px; font-weight:700; }
+.focus-metrics strong { margin:4px 0; overflow:hidden; color:#234cbc; font-size:20px; font-variant-numeric:tabular-nums; text-overflow:ellipsis; white-space:nowrap; }
+.focus-metrics strong em { font-size:12px; font-style:normal; }
+.focus-metrics p { color:#748198; font-size:12px; }
+.focus-chart-head { min-height:48px; display:flex; align-items:flex-start; justify-content:space-between; gap:9px; }
+.focus-chart-head h3 { margin-top:4px; font-size:14px; }
+.manager-pill { padding:5px 8px; display:flex; align-items:center; gap:6px; border:1px solid var(--border); border-radius:8px; color:#66748a; font-size:12px; white-space:nowrap; }
+.reconciliation-card { margin:0; padding:0; overflow:hidden; }
+.section-head { padding:20px 22px 15px; display:flex; align-items:flex-end; justify-content:space-between; gap:16px; border-bottom:1px solid var(--line-soft); }
+.manager-mosaic { padding:12px; display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; background:#f8fafd; }
+.manager-card { position:relative; min-width:0; min-height:104px; padding:12px 12px 16px; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:9px; overflow:hidden; border:1px solid var(--border); border-radius:13px; background:#fff; text-align:left; }
+.manager-card:hover { border-color:rgba(49,91,216,.28); }
+.manager-card.active { border-color:rgba(49,91,216,.32); background:linear-gradient(145deg,var(--soft-blue),#fff); box-shadow:inset 3px 0 0 var(--blue); }
+.manager-copy { min-width:0; display:grid; gap:1px; }
+.manager-copy small, .manager-copy em, .manager-revenue small { color:#748198; font-size:12px; line-height:1.35; font-style:normal; }
+.manager-copy strong { font-size:13px; }
+.manager-revenue { grid-column:1/-1; display:flex; align-items:baseline; justify-content:space-between; gap:6px; }
+.manager-revenue strong { color:#234cbc; font-size:15px; }
+.manager-progress { position:absolute; left:0; right:0; bottom:0; height:3px; background:#edf1f6; }
+.manager-progress em { height:100%; display:block; }
+.orders-section { padding:22px 24px 24px; }
+.orders-head { margin-bottom:16px; display:flex; align-items:center; justify-content:space-between; gap:22px; }
+.orders-owner { min-width:0; display:flex; align-items:center; gap:12px; }
+.avatar.small { width:42px; height:42px; border-radius:11px; }
+.orders-head h3 { margin-bottom:3px; color:#1f2b42; font-size:18px; line-height:1.35; }
+.orders-head p { color:var(--muted); font-size:12px; line-height:1.45; }
+.order-tools { flex:none; display:flex; gap:10px; }
+.order-search { position:relative; width:300px; min-width:300px; }
+.order-search svg { position:absolute; z-index:2; left:12px; top:12px; width:18px; height:18px; fill:none; stroke:var(--subtle); stroke-width:1.8; pointer-events:none; }
+.order-search input { width:100%; min-width:0; height:42px; padding:0 38px 0 40px; border:1px solid var(--border); border-radius:11px; outline:0; font-size:13px; }
+.order-search-hint { position:absolute; z-index:1; top:50%; left:40px; right:38px; overflow:visible; color:var(--subtle); font-size:13px; line-height:1; white-space:nowrap; pointer-events:none; transform:translateY(-50%); }
+.order-tools .ui-select { min-width:148px; min-height:42px; border-color:var(--border); border-radius:11px; background:#fff; font-size:12px; }
+.order-list { overflow:hidden; border:1px solid var(--border); border-radius:14px; background:#fff; }
+.order-list-head, .order-strip { display:grid; grid-template-columns:46px minmax(240px,1.6fr) minmax(178px,1.05fr) minmax(168px,1fr) 112px minmax(190px,.95fr) 112px; align-items:center; gap:16px; }
+.order-list-head { min-height:44px; padding:0 16px; color:#68768d; background:#f3f6fa; font-size:12px; font-weight:780; }
+.order-strip { min-height:88px; padding:12px 16px; border-top:1px solid var(--line-soft); color:#536078; font-size:13px; line-height:1.45; }
+.order-strip:hover { background:#f9fbfe; }
+.order-strip > span, .order-strip > strong { min-width:0; }
+.order-seq { color:#8e9aae; font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; font-size:12px; font-weight:750; font-variant-numeric:tabular-nums; }
+.strip-product { display:grid; gap:5px; }
+.strip-product strong { display:-webkit-box; overflow:hidden; color:#253249; font-size:14px; line-height:1.4; text-overflow:ellipsis; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
+.strip-product small { color:#6f7c91; font-size:12px; }
+.strip-id { display:flex; align-items:center; gap:8px; }
+.order-strip code { display:block; overflow:hidden; color:#3f4d66; font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; font-size:12px; line-height:1.55; font-weight:520; font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; letter-spacing:.01em; text-overflow:ellipsis; white-space:nowrap; }
+.strip-ticket code { color:var(--blue); }
+.strip-id em { color:var(--danger); font-style:normal; }
+.strip-id button { flex:none; min-width:44px; min-height:32px; padding:5px 8px; border:0; border-radius:7px; color:#52637d; background:#eef2f7; font-size:12px; }
+.strip-id button.copied { color:#087d73; background:#e5f7f3; }
+.strip-time { color:#68768e; font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
+.strip-income { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:center; gap:9px; color:#234cbc; font-variant-numeric:tabular-nums; }
+.income-value { min-width:0; display:flex; align-items:center; gap:6px; white-space:nowrap; }
+.income-value strong { font-size:16px; white-space:nowrap; }
+.income-value em { flex:none; padding:3px 7px; border-radius:6px; color:#7b4c00; background:#fff1ce; font-size:12px; line-height:1.3; font-style:normal; font-weight:800; white-space:nowrap; }
+.income-report-button { min-width:82px; min-height:40px; padding:7px 10px; border:1px solid #d5e0f2; border-radius:9px; color:#315bd8; background:#f6f9ff; font-size:12px; font-weight:750; white-space:nowrap; }
+.income-report-button:hover { border-color:#bdcffd; background:#edf3ff; }
+.order-status { display:flex; align-items:center; gap:7px; font-size:12px; font-weight:750; white-space:nowrap; }
+.order-status.shipped, .order-status.completed { color:var(--teal); }
+.order-status.pending-ship, .order-status.pending-payment, .order-status.refunding, .order-status.query-pending, .order-status.unknown { color:#a56609; }
+.order-status.refunded, .order-status.closed, .order-status.query-error, .order-status.missing { color:var(--danger); }
+.revenue-empty { padding:38px 18px; text-align:center; }
+.revenue-empty b { font-size:13px; }
+.revenue-empty p { margin-top:3px; color:#69768b; font-size:12px; }
+.page-empty { margin-top:12px; }
+.reconciliation-foot { min-height:52px; padding:11px 20px; display:flex; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--border); color:#69768b; background:#f8fafd; font-size:12px; }
+.reconciliation-foot strong { color:var(--ink); font-size:13px; }
+.actual-revenue-drawer { position:fixed; top:76px; right:12px; bottom:12px; z-index:70; width:min(560px,calc(100vw - 24px)); min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; overflow:hidden; border:1px solid rgba(191,205,231,.86); border-radius:20px; background:rgba(255,255,255,.98); box-shadow:0 24px 64px rgba(17,26,43,.22),0 4px 18px rgba(36,87,214,.08); }
+.actual-revenue-drawer.side-left { right:auto; left:12px; }
+.actual-revenue-head { display:flex; align-items:flex-start; justify-content:space-between; gap:18px; padding:19px 20px 16px; border-bottom:1px solid var(--line-soft); background:linear-gradient(135deg,rgba(255,255,255,.99),rgba(238,245,255,.94)); }
+.actual-revenue-head h2 { margin:4px 0 3px; font-size:21px; }
+.actual-revenue-head > div > p:last-child { color:#69768b; font-size:12px; }
+.actual-revenue-head-actions { display:flex; align-items:center; gap:8px; }
+.drawer-close { display:grid; flex:0 0 auto; place-items:center; width:44px; height:44px; padding:0; border:1px solid var(--border); border-radius:12px; color:var(--muted); background:#fff; cursor:pointer; transition:color .18s ease,border-color .18s ease,background .18s ease; }
+.drawer-close:hover:not(:disabled) { border-color:rgba(36,87,214,.3); color:var(--blue); background:var(--soft-blue); }
+.drawer-close:focus-visible { outline:3px solid rgba(36,87,214,.22); outline-offset:2px; }
+.drawer-close:disabled { opacity:.45; cursor:wait; }
+.drawer-close svg { width:19px; height:19px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.actual-revenue-body { min-height:0; overflow-y:auto; overscroll-behavior:contain; padding:18px 20px 22px; scrollbar-gutter:stable; }
+.reported-badge { padding:5px 8px; border-radius:999px; color:#8b5200; background:#fff2d4; font-size:12px; font-weight:800; white-space:nowrap; }
+.amount-compare { margin:0 0 17px; display:grid; grid-template-columns:1fr auto 1fr; align-items:center; gap:10px; }
+.amount-compare article { min-width:0; padding:12px; border:1px solid var(--border); border-radius:12px; background:#f8fafd; }
+.amount-compare article.actual { border-color:#cad8ff; background:#f1f5ff; }
+.amount-compare small { display:block; color:#69768b; font-size:12px; }
+.amount-compare strong { margin-top:3px; display:block; overflow:hidden; color:#35425a; font-size:16px; text-overflow:ellipsis; white-space:nowrap; }
+.amount-compare article.actual strong { color:#234cbc; }
+.amount-compare > i { color:#9aa6b8; font-size:15px; font-style:normal; }
+.actual-field { position:relative; margin-top:15px; display:grid; gap:7px; }
+.actual-field > span:first-child { color:var(--ink); font-size:12px; font-weight:760; }
+.actual-field > span b { color:var(--danger); }
+.actual-field > span small { color:#748198; font-size:12px; font-weight:600; }
+.actual-field > small { color:#69768b; font-size:12px; line-height:1.45; }
+.money-input { position:relative; display:block; }
+.money-input i { position:absolute; left:13px; top:13px; color:#64728a; font-size:13px; font-style:normal; font-weight:700; }
+.money-input input { width:100%; min-height:46px; padding:10px 12px 10px 31px; outline:0; font-size:16px; font-weight:700; }
+.money-input input:focus, .actual-field textarea:focus { border-color:#8eabf8; box-shadow:0 0 0 3px rgba(49,91,216,.11); }
+.actual-field textarea { width:100%; min-height:78px; padding:10px 12px; resize:vertical; outline:0; font-size:12px; line-height:1.5; }
+.field-error { color:var(--danger); font-size:12px; font-style:normal; }
+.evidence-uploader { position:relative; min-height:154px; padding:18px; display:grid; place-items:center; align-content:center; gap:5px; overflow:hidden; border:1px dashed #aebddb; border-radius:13px; color:#60708a; background:#f8faff; text-align:center; cursor:pointer; }
+.evidence-uploader:hover { border-color:#7395ed; background:#f2f6ff; }
+.evidence-uploader:focus-within { border-color:#7395ed; box-shadow:0 0 0 3px rgba(49,91,216,.11); }
+.evidence-uploader input { position:absolute; width:1px; height:1px; opacity:0; }
+.evidence-uploader svg { width:28px; height:28px; fill:none; stroke:#4e72d7; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; }
+.evidence-uploader strong { font-size:12px; }
+.evidence-uploader small { color:#69768b; font-size:12px; }
+.evidence-uploader.readonly { cursor:default; }
+.evidence-preview-shell { position:relative; overflow:hidden; border:1px solid #b9c9e8; border-radius:13px; background:#eef2f7; }
+.evidence-preview-button { position:relative; width:100%; min-height:230px; padding:0; display:block; overflow:hidden; border:0; background:transparent; cursor:zoom-in; }
+.evidence-preview-button img { width:100%; height:230px; display:block; object-fit:contain; }
+.evidence-preview-button > span { position:absolute; inset:auto 10px 10px; min-height:34px; padding:8px 12px; display:grid; place-items:center; border-radius:8px; color:#fff; background:rgba(23,32,51,.78); font-size:12px; font-weight:750; }
+.evidence-preview-button:focus-visible { outline:3px solid rgba(49,91,216,.32); outline-offset:-3px; }
+.evidence-replace-button { position:absolute; right:10px; top:10px; min-height:34px; padding:8px 12px; display:grid; place-items:center; border:1px solid rgba(255,255,255,.78); border-radius:8px; color:#fff; background:rgba(23,32,51,.78); font-size:12px; font-weight:750; cursor:pointer; }
+.evidence-replace-button input { position:absolute; width:1px; height:1px; opacity:0; }
+.evidence-meta { display:flex; align-items:center; justify-content:space-between; gap:10px; color:#69768b; font-size:12px; }
+.evidence-meta span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.evidence-meta button { min-width:72px; min-height:44px; padding:8px 10px; border:0; border-radius:8px; color:var(--danger); background:transparent; font-size:12px; font-weight:650; }
+.evidence-meta button:hover { background:rgba(169,70,117,.07); }
+.note-count { justify-self:end; }
+.report-history-note { margin-top:15px; padding:9px 11px; display:flex; align-items:center; justify-content:space-between; gap:10px; border-radius:10px; color:#69768b; background:#f4f6fa; font-size:12px; }
+.report-history-note strong { color:#4e5a70; }
+.actual-report-error { margin-top:12px; padding:9px 10px; border-radius:9px; color:var(--danger); background:rgba(169,70,117,.08); font-size:12px; }
+.actual-revenue-actions { padding:14px 20px; display:flex; justify-content:flex-end; gap:8px; border-top:1px solid var(--line-soft); background:rgba(255,255,255,.98); }
+.actual-revenue-actions .btn { min-height:44px; }
+.remove-report-button { margin-right:auto; border-color:#edc9d8; color:#a93669; background:#fff7fa; }
+.actual-revenue-enter-active,.actual-revenue-leave-active { transition:transform .22s ease,opacity .18s ease; }
+.actual-revenue-enter-from,.actual-revenue-leave-to { transform:translateX(28px); opacity:0; }
+.actual-revenue-drawer.side-left.actual-revenue-enter-from,.actual-revenue-drawer.side-left.actual-revenue-leave-to { transform:translateX(-28px); }
+.evidence-drawer { position:fixed; top:88px; right:12px; bottom:24px; z-index:76; width:min(560px,calc(100vw - 24px)); min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr); overflow:hidden; border:1px solid rgba(191,205,231,.86); border-radius:20px; background:rgba(255,255,255,.98); box-shadow:0 24px 64px rgba(17,26,43,.22),0 4px 18px rgba(36,87,214,.08); }
+.evidence-drawer.side-left { right:auto; left:12px; }
+.evidence-drawer-head { display:flex; align-items:flex-start; justify-content:space-between; gap:16px; padding:19px 20px 16px; border-bottom:1px solid var(--line-soft); background:linear-gradient(135deg,rgba(255,255,255,.99),rgba(238,245,255,.94)); }
+.evidence-drawer-head h2 { margin:2px 0 0; color:var(--ink); font-size:20px; }
+.evidence-drawer-head > div > span { display:block; max-width:620px; margin-top:4px; overflow-wrap:anywhere; color:var(--muted); font-size:12px; }
+.evidence-drawer-body { position:relative; min-height:0; overflow:hidden; background:#f5f7fb; }
+.evidence-drawer-body img { position:absolute; top:16px; left:50%; display:block; width:min(400px,calc(100% - 36px)); height:calc(100% - 40px); border-radius:12px; object-fit:contain; transform:translateX(-50%); filter:drop-shadow(0 10px 20px rgba(17,26,43,.16)); }
+.evidence-drawer-enter-active,.evidence-drawer-leave-active { transition:transform .22s ease,opacity .18s ease; }
+.evidence-drawer-enter-from,.evidence-drawer-leave-to { transform:translateX(28px); opacity:0; }
+.evidence-drawer.side-left.evidence-drawer-enter-from,.evidence-drawer.side-left.evidence-drawer-leave-to { transform:translateX(-28px); }
+
+@media (max-width:1200px) {
+  .revenue-workspace { grid-template-columns:238px minmax(0,1fr); }
+  .analytics-layout { grid-template-columns:1fr; }
+  .manager-focus-panel { min-height:500px; }
+  .order-list-head, .order-strip { grid-template-columns:42px minmax(190px,1.4fr) minmax(160px,1fr) minmax(145px,.9fr) minmax(184px,1fr) 108px; gap:11px; }
+  .order-list-head > :nth-child(5), .order-strip > :nth-child(5) { display:none; }
+}
+@media (max-width:1050px) {
+  .revenue-workspace { grid-template-columns:1fr; }
+  .activity-ledger { position:static; }
+  .activity-ledger-list { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; }
+  .manager-mosaic { grid-template-columns:repeat(2,minmax(0,1fr)); }
+}
+@media (max-width:900px) {
+  .order-list { display:grid; gap:10px; overflow:visible; border:0; background:transparent; }
+  .order-list-head { display:none; }
+  .order-strip { min-height:0; padding:14px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px 16px; border:1px solid var(--border); border-radius:13px; background:#fff; }
+  .order-strip > span, .order-strip > strong { display:grid; gap:3px; }
+  .order-strip > span::before, .order-strip > strong::before { content:attr(data-label); color:#6f7c91; font-family:inherit; font-size:12px; font-weight:750; }
+  .order-seq, .strip-time { display:none!important; }
+  .strip-product, .strip-id { grid-column:1/-1; }
+  .strip-product strong { white-space:normal; }
+  .strip-id { display:flex!important; flex-wrap:wrap; }
+  .strip-id::before { width:100%; }
+  .strip-income { display:flex!important; align-items:flex-end; flex-direction:column; }
+  .strip-income::before { align-self:flex-end; }
+  .income-report-button { min-height:44px; }
+}
+@media (max-width:720px) {
+  .revenue-title { align-items:flex-start; }
+  .title-line { align-items:flex-start; flex-direction:column; gap:5px; }
+  .title-actions { width:100%; display:grid; grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr); }
+  .title-actions .btn { width:100%; }
+  .account-status { width:100%; }
+  .activity-ledger-list { grid-template-columns:1fr; }
+  .current-campaign { min-height:300px; padding:20px 18px 96px; align-items:flex-start; flex-direction:column; gap:10px; }
+  .campaign-copy h2 { font-size:25px; }
+  .campaign-total { min-width:0; padding:0; border-left:0; text-align:left; }
+  .campaign-total strong { font-size:27px; }
+  .campaign-foot { min-height:82px; padding:10px 18px; align-items:flex-start; justify-content:center; flex-direction:column; gap:5px; }
+  .campaign-foot .average-copy { display:none; }
+  .primary-chart-card, .manager-focus-panel { padding-inline:13px; }
+  .chart-head { min-height:92px; }
+  .vertical-chart { height:320px; gap:6px; }
+  .column-value { padding-inline:2px; font-size:12px; }
+  .manager-focus-head { grid-template-columns:auto minmax(0,1fr); }
+  .manager-rank { grid-column:2; justify-self:start; }
+  .manager-mosaic { grid-template-columns:repeat(2,minmax(0,1fr)); }
+  .orders-head { align-items:stretch; flex-direction:column; }
+  .order-tools { display:grid; grid-template-columns:1fr; }
+  .order-search { width:100%; min-width:0; }
+  .order-search input { font-size:16px; }
+  .order-list { display:grid; gap:8px; overflow:visible; border:0; background:transparent; }
+  .order-list-head { display:none; }
+  .order-strip { padding:13px; gap:10px 12px; }
+  .order-strip > span, .order-strip > strong { gap:3px; }
+  .order-strip > span::before, .order-strip > strong::before { font-size:12px; }
+  .order-seq, .strip-time { display:none!important; }
+  .strip-product, .strip-id { grid-column:1/-1; }
+  .strip-product strong { white-space:normal; }
+  .strip-id { display:flex!important; flex-wrap:wrap; }
+  .strip-id::before { width:100%; }
+  .strip-income { justify-items:end; }
+  .reconciliation-foot { align-items:flex-start; flex-direction:column; }
+  .actual-revenue-drawer,.actual-revenue-drawer.side-left { top:auto; right:0; left:0; bottom:0; width:100%; max-height:90dvh; border-radius:20px 20px 0 0; }
+  .actual-revenue-head,.actual-revenue-body,.actual-revenue-actions { padding-inline:16px; }
+  .actual-revenue-head { align-items:flex-start; flex-direction:row; gap:8px; }
+  .actual-revenue-head-actions { align-items:flex-end; flex-direction:column-reverse; }
+  .amount-compare { grid-template-columns:1fr; }
+  .amount-compare > i { display:none; }
+  .evidence-preview-button, .evidence-preview-button img { min-height:200px; height:200px; }
+  .actual-revenue-actions { display:grid; grid-template-columns:1fr 1fr; }
+  .remove-report-button { grid-column:1/-1; margin-right:0; }
+  .actual-revenue-enter-from,.actual-revenue-leave-to,.actual-revenue-drawer.side-left.actual-revenue-enter-from,.actual-revenue-drawer.side-left.actual-revenue-leave-to { transform:translateY(28px); opacity:0; }
+  .evidence-drawer,.evidence-drawer.side-left { top:auto; right:0; left:0; bottom:0; width:100%; height:90dvh; max-height:90dvh; border-radius:20px 20px 0 0; }
+  .evidence-drawer-head,.evidence-drawer-body { padding-inline:16px; }
+  .evidence-drawer-enter-from,.evidence-drawer-leave-to,.evidence-drawer.side-left.evidence-drawer-enter-from,.evidence-drawer.side-left.evidence-drawer-leave-to { transform:translateY(28px); opacity:0; }
+}
+
+@media (prefers-reduced-motion:reduce) {
+  .ledger-expand svg { transition:none; }
+}
+@media (max-width:430px) {
+  .manager-mosaic { grid-template-columns:1fr; }
+  .focus-metrics { grid-template-columns:1fr; }
+  .manager-focus-panel { min-height:590px; }
+}
+@media (prefers-reduced-motion:reduce) {
+  .title-actions svg.spinning { animation:none; }
+  *,*::before,*::after { transition-duration:.01ms!important; }
+}
+</style>

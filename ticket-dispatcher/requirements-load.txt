@@ -1,0 +1,5 @@
+-r requirements-dev.txt
+
+# 压测工具仅安装在发压机，不进入生产 API 依赖。
+locust>=2.37,<3
+websocket-client>=1.8,<2

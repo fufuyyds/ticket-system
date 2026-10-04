@@ -1,0 +1,50 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# 运行时生成
+config/runtime/
+config/backups/
+config/*.db
+config/*.db-shm
+config/*.db-wal
+config/*.db-journal
+config/*.key
+config/scheduler.db
+config/admin_auth.db
+config/admin_auth.db-shm
+config/admin_auth.db-wal
+config/admin_auth.key
+logs/
+*.log
+*.dmp
+*.bin
+
+# 前端
+dashboard/node_modules/
+dashboard/dist/
+dashboard/.env
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# 敏感配置（不提交真实 cookie/密钥）
+config/settings.yaml
+config/accounts.yaml
+config/config.yaml
+config/public_sessions.json
+config/public_tasks.json
+config/public_ticket_catalog.json
+config/scheduler.db-shm
+config/scheduler.db-wal
+bili_config.json
+bili_login.png

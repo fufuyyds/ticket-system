@@ -1,0 +1,9 @@
+[Unit]
+Description=Ticket Dispatcher API health watchdog
+After=ticket-dispatcher.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=__ENV_FILE__
+Environment=TICKET_DISPATCHER_SERVICE=__SERVICE_NAME__.service
+ExecStart=__REPO_DIR__/scripts/api-health-watchdog.sh

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Ticket Dispatcher API liveness every 10 seconds
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=10s
+AccuracySec=2s
+Unit=__SERVICE_NAME__-healthcheck.service
+
+[Install]
+WantedBy=timers.target
