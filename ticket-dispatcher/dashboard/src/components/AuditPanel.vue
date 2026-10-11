@@ -1,25 +1,11 @@
 <template>
   <div class="audit-page">
-    <section class="page-title section-page-title">
-      <div>
-        <p class="eyebrow">Audit / Campaign review</p>
-        <div class="title-line">
-          <h1>抢票活动复盘中心</h1>
-          <BusinessSwitch />
-          <span class="freshness"><i></i>{{ auditFreshness }}</span>
-        </div>
-      </div>
-      <div class="title-actions">
-        <button class="btn" type="button" @click="refreshPage" :disabled="refreshing">
-          <svg :class="{ spinning: refreshing }" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6"/></svg>
-          {{ refreshing ? '刷新中' : '刷新数据' }}
-        </button>
-        <button class="btn" type="button" @click="exportOrders" :disabled="!filteredOrders.length">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg>
-          导出当前活动
-        </button>
-      </div>
-    </section>
+    <PageHeader title="活动复盘" :sync-state="pageSyncState" :ready="cppAudit ? dataReady : store.auditLoaded" :refreshing="refreshing" @refresh="refreshPage">
+      <button class="btn" type="button" @click="exportOrders" :disabled="!filteredOrders.length">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg>
+        导出当前活动
+      </button>
+    </PageHeader>
 
     <section v-if="currentCampaign" class="analytics-grid" aria-label="当前活动成功订单分析">
       <article class="card order-time-panel">
@@ -110,61 +96,45 @@
 
     <section v-if="campaigns.length" class="audit-workspace">
       <aside class="campaign-panel card" aria-labelledby="campaign-list-title">
-        <div class="panel-head compact-head">
-          <div><p class="eyebrow">Campaigns</p><h2 id="campaign-list-title">抢票活动</h2></div>
-          <span class="count-badge">{{ campaigns.length }}</span>
+        <div class="campaign-directory-head">
+          <div><p class="eyebrow">Campaigns</p><h2 id="campaign-list-title">活动分类</h2></div>
+          <span>{{ campaigns.length }}</span>
         </div>
         <div class="campaign-list">
-          <button
-            v-for="campaign in campaigns"
-            :key="campaign.key"
-            class="campaign-item"
-            :class="{ active: campaign.key === selectedCampaignKey }"
-            type="button"
-            :aria-pressed="campaign.key === selectedCampaignKey"
-            @click="selectCampaign(campaign.key)"
-          >
-            <div class="campaign-item-top">
-              <time>{{ campaignDateLabel(campaign) }}</time>
-              <span class="campaign-status" :class="campaign.status.code">{{ campaign.status.label }}</span>
+          <div v-for="(campaign, index) in campaigns" :key="campaign.key" class="campaign-tree">
+            <div class="campaign-tree-row" :class="{ childActive: campaign.key === selectedCampaignKey && selectedSaleWindow !== 'all', expandable: campaignBatches(campaign).length }">
+              <button
+                class="campaign-item"
+                :class="{ active: campaign.key === selectedCampaignKey && selectedSaleWindow === 'all' }"
+                type="button"
+                :aria-pressed="campaign.key === selectedCampaignKey && selectedSaleWindow === 'all'"
+                :aria-label="`${campaign.title}，${campaign.status.label}，${campaign.applications} 申请，${campaign.success} 成功，${campaign.tickets} 张票`"
+                @click="selectCampaign(campaign.key)"
+              >
+                <span class="campaign-directory-icon" :class="['violet', 'blue', 'teal', 'cyan'][index % 4]"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V9a2 2 0 0 0 0 4v3.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5V13a2 2 0 0 0 0-4Z"/></svg></span>
+                <span class="campaign-item-copy">
+                  <strong :title="campaign.title">{{ campaign.title }}</strong>
+                  <small :title="`${campaignDateLabel(campaign)} · ${campaignSubtitle(campaign)}`">{{ campaignDateLabel(campaign) }}</small>
+                </span>
+              </button>
+              <button v-if="campaignBatches(campaign).length" class="campaign-expand" type="button" :aria-expanded="isCampaignExpanded(campaign.key)" :aria-label="`${isCampaignExpanded(campaign.key) ? '收起' : '展开'} ${campaign.title} 的开抢时间`" @click="toggleCampaignExpanded(campaign.key)">
+                <svg :class="{ expanded: isCampaignExpanded(campaign.key) }" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>
+              </button>
             </div>
-            <strong :title="campaign.title">{{ campaign.title }}</strong>
-            <small>{{ campaignSubtitle(campaign) }}</small>
-            <div class="campaign-item-stats">
-              <span><b>{{ campaign.applications }}</b> 申请</span>
-              <span><b>{{ campaign.success }}</b> 成功</span>
-              <span><b>{{ campaign.tickets }}</b> 张票</span>
+            <div v-show="isCampaignExpanded(campaign.key)" class="campaign-batches" aria-label="切换开抢时间">
+              <button
+                v-for="window in campaignBatches(campaign)"
+                :key="window.deadline"
+                type="button"
+                :class="{ active: campaign.key === selectedCampaignKey && selectedSaleWindow === String(window.deadline) }"
+                :aria-pressed="campaign.key === selectedCampaignKey && selectedSaleWindow === String(window.deadline)"
+                :title="`${window.status.label} · ${window.applications} 申请 · ${window.success} 成功 · ${window.tickets} 张票`"
+                @click="selectCampaignBatch(campaign, window)"
+              >
+                <span class="batch-dot" aria-hidden="true"></span>
+                <span class="campaign-batch-copy"><strong>{{ saleWindowButtonLabel(window.deadline) }}</strong><small>开抢批次</small></span>
+              </button>
             </div>
-          </button>
-        </div>
-        <div v-if="saleWindowViews.length > 1" class="sale-window-switch" aria-label="切换开抢时间">
-          <div class="sale-window-switch-head">
-            <strong>开抢时间</strong>
-            <span>点击切换统计</span>
-          </div>
-          <div class="sale-window-options">
-            <button
-              class="sale-window-option"
-              :class="{ active: selectedSaleWindow === 'all' }"
-              type="button"
-              :aria-pressed="selectedSaleWindow === 'all'"
-              @click="selectSaleWindow('all')"
-            >
-              <span><b>全部汇总</b><em>活动总览</em></span>
-              <small>{{ currentActivity.applications }} 申请 · {{ currentActivity.success }} 单 · {{ currentActivity.tickets }} 张</small>
-            </button>
-            <button
-              v-for="window in saleWindowViews"
-              :key="window.deadline"
-              class="sale-window-option"
-              :class="{ active: selectedSaleWindow === String(window.deadline) }"
-              type="button"
-              :aria-pressed="selectedSaleWindow === String(window.deadline)"
-              @click="selectSaleWindow(window.deadline)"
-            >
-              <span><b>{{ saleWindowButtonLabel(window.deadline) }}</b><em :class="window.status.code">{{ window.status.label }}</em></span>
-              <small>{{ window.applications }} 申请 · {{ window.success }} 单 · {{ window.tickets }} 张</small>
-            </button>
           </div>
         </div>
       </aside>
@@ -370,7 +340,7 @@
 </template>
 
 <script setup>
-import BusinessSwitch from './BusinessSwitch.vue'
+import PageHeader from './PageHeader.vue'
 import { computed, nextTick, onUnmounted, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useSchedulerStore } from '../stores/scheduler'
 import { useAdminAuth } from '../auth'
@@ -390,11 +360,16 @@ const props = defineProps({
 
 const PAGE_SIZE = 20
 const store = useSchedulerStore()
+const pageSyncState = computed(() => store.pageSyncState(props.cppAudit ? ['cpp'] : ['audit'], props.cppAudit ? [] : ['auditStatuses']))
 const auth = useAdminAuth()
 const canViewTeam = auth.canViewTeam
 const campaigns = computed(() => props.campaignsOverride ?? buildAuditCampaigns(
   mergeAuditApplicationRows(store.auditResults, store.auditApplications),
 ))
+const campaignBatchViews = computed(() => new Map(campaigns.value.map(campaign => [
+  campaign.key, buildAuditSaleWindowViews(campaign).sort((left, right) => right.deadline - left.deadline),
+])))
+const expandedCampaignKey = ref('')
 const selectedCampaignKey = ref('')
 const selectedSaleWindow = ref('all')
 const selectedManagerId = ref('all')
@@ -582,11 +557,6 @@ const orderScopeText = computed(() => {
     : campaign.managers.find(item => item.id === selectedManagerId.value)?.name || '所选代理'
   return `${campaignDateLabel(campaign)} · ${manager}`
 })
-const auditFreshness = computed(() => (
-  auditUpdatedAt.value || (props.cppAudit && props.dataReady)
-    ? `审计数据 ${auditUpdatedAt.value ? relativeTime(auditUpdatedAt.value) : '已同步'}`
-    : '正在同步审计数据'
-))
 const orderStatusMessage = computed(() => {
   if (props.cppAudit) return visibleStatusTargets.value.length ? 'CPP 成功结果已确认' : '当前页没有可查询的订单号'
   if (orderStatusLoading.value) return '正在查询 B 站实际订单状态'
@@ -598,15 +568,18 @@ const orderStatusMessage = computed(() => {
 watch(campaigns, values => {
   if (!values.length) {
     selectedCampaignKey.value = ''
+    selectedSaleWindow.value = 'all'
+    expandedCampaignKey.value = ''
     return
   }
   if (!values.some(campaign => campaign.key === selectedCampaignKey.value)) {
     selectedCampaignKey.value = values[0].key
+    selectedSaleWindow.value = 'all'
   }
+  if (!values.some(campaign => campaign.key === expandedCampaignKey.value)) expandedCampaignKey.value = ''
   auditUpdatedAt.value = Date.now()
 }, { immediate: true })
 watch(selectedCampaignKey, () => {
-  selectedSaleWindow.value = 'all'
   selectedManagerId.value = 'all'
   currentPage.value = 1
   closeOrder()
@@ -639,8 +612,19 @@ watch(
   { immediate: true },
 )
 
-function selectCampaign(key) { selectedCampaignKey.value = key }
-function selectSaleWindow(deadline) { selectedSaleWindow.value = String(deadline) }
+function campaignBatches(campaign) { return campaignBatchViews.value.get(campaign.key) || [] }
+function isCampaignExpanded(key) { return expandedCampaignKey.value === key }
+function toggleCampaignExpanded(key) { expandedCampaignKey.value = isCampaignExpanded(key) ? '' : key }
+function selectCampaign(key) {
+  selectedCampaignKey.value = key
+  selectedSaleWindow.value = 'all'
+  expandedCampaignKey.value = campaignBatchViews.value.get(key)?.length ? key : ''
+}
+function selectCampaignBatch(campaign, window) {
+  selectedCampaignKey.value = campaign.key
+  selectedSaleWindow.value = String(window.deadline)
+  expandedCampaignKey.value = campaign.key
+}
 function selectManager(id) { selectedManagerId.value = selectedManagerId.value === id ? 'all' : String(id) }
 function resetOrderAnalytics() {
   const options = orderTimeOptions.value
@@ -849,7 +833,7 @@ async function refreshOrderStatuses(force = false) {
   const requestSeq = ++orderStatusRequestSeq.value
   orderStatusLoading.value = true
   orderStatusError.value = ''
-  const request = api.bilibiliOrderStatuses(targets, force)
+  const request = store.trackPageSync(['auditStatuses'], () => api.bilibiliOrderStatuses(targets, force))
   orderStatusRefreshPromise = request
   try {
     const response = await request
@@ -887,6 +871,8 @@ async function refreshPage() {
     else await store.refreshAudit()
     auditUpdatedAt.value = Date.now()
     await refreshOrderStatuses(true)
+  } catch {
+    // 请求错误由统一同步标签显示，保留现有数据并允许再次刷新。
   } finally {
     refreshing.value = false
   }
@@ -1008,11 +994,6 @@ onUnmounted(() => {
 
 <style scoped>
 .sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
-.title-line { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
-.freshness { display:inline-flex; align-items:center; gap:6px; min-height:26px; padding:3px 9px; border:1px solid rgba(15,159,154,.18); border-radius:999px; color:var(--teal); background:var(--soft-teal); font-size:11px; font-weight:760; }
-.freshness i { width:7px; height:7px; border-radius:50%; background:var(--teal); box-shadow:0 0 8px rgba(15,159,154,.38); }
-.title-actions { display:flex; justify-content:flex-end; gap:8px; flex-wrap:wrap; }
-.title-actions svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
 .spinning { animation:audit-spin .8s linear infinite; }
 @keyframes audit-spin { to { transform:rotate(360deg); } }
 .analytics-grid { display:grid; grid-template-columns:minmax(620px,2.15fr) minmax(330px,1fr); gap:12px; align-items:stretch; margin-bottom:14px; }
@@ -1025,7 +1006,7 @@ onUnmounted(() => {
 .peak-chip b { font-size:10px; font-variant-numeric:tabular-nums; }
 .time-filter { height:82px; display:flex; align-items:center; gap:8px 10px; margin-top:7px; padding:8px; border:1px solid var(--line-soft); border-radius:14px; background:#f7f9fc; }
 .time-modes { min-height:44px; display:flex; flex:0 0 auto; align-items:center; padding:3px; border:1px solid var(--border); border-radius:10px; background:#edf2f8; }
-.time-modes button, .breakdown-tabs button { min-height:44px; padding:6px 11px; border:0; border-radius:7px; color:var(--muted); background:transparent; font-size:10px; font-weight:750; }
+.time-modes button, .breakdown-tabs button { min-height:44px; padding:6px 11px; border:0; border-radius:7px; color:var(--muted); background:transparent; font-size:10px; font-weight:var(--font-medium); }
 .time-modes button:hover, .breakdown-tabs button:hover { color:var(--blue); }
 .time-modes button.active, .breakdown-tabs button.active { color:var(--blue); background:#fff; box-shadow:0 3px 10px rgba(35,57,91,.1); }
 .time-modes button:focus-visible, .breakdown-tabs button:focus-visible, .breakdown-back:focus-visible, .breakdown-row:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
@@ -1107,49 +1088,48 @@ onUnmounted(() => {
 .breakdown-row > strong { font-size:9px; text-align:right; }
 .breakdown-row > small { color:var(--subtle); font-size:8px; text-align:right; }
 .breakdown-row > svg { color:#8a9ab2; }
-.metric-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:14px; }
-.metric-card { min-height:120px; display:flex; align-items:flex-start; gap:13px; padding:17px; border:1px solid rgba(255,255,255,.78); border-radius:18px; background:var(--card); box-shadow:0 16px 42px rgba(32,54,86,.08); }
-.metric-card.success-card { background:linear-gradient(145deg,rgba(234,249,248,.88),rgba(255,255,255,.9)); }
 .metric-icon { width:36px; height:36px; display:grid; flex:0 0 auto; place-items:center; border-radius:11px; }
 .metric-icon svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.9; stroke-linecap:round; stroke-linejoin:round; }
 .metric-icon.blue { color:var(--blue); background:var(--soft-blue); }
 .metric-icon.violet { color:var(--violet); background:var(--soft-violet); }
 .metric-icon.teal { color:var(--teal); background:var(--soft-teal); }
-.metric-icon.amber { color:#a86108; background:#fff4df; }
-.metric-card > div { display:grid; gap:3px; }
-.metric-card span { color:var(--muted); font-size:12px; font-weight:700; }
-.metric-card strong { margin:3px 0; color:var(--ink); font-size:31px; line-height:1; font-variant-numeric:tabular-nums; }
-.metric-card small { color:var(--subtle); font-size:11px; }
-.audit-workspace { display:grid; grid-template-columns:286px minmax(0,1fr); gap:14px; align-items:start; }
-.campaign-panel { position:sticky; top:74px; padding:16px 13px 12px; }
-.compact-head { align-items:center; }
+.audit-workspace { display:grid; grid-template-columns:280px minmax(0,1fr); gap:14px; align-items:start; }
+.campaign-panel { position:sticky; top:74px; padding:0; overflow:hidden; }
+.campaign-directory-head { min-height:78px; display:flex; align-items:center; justify-content:space-between; gap:10px; padding:14px 16px; border-bottom:1px solid var(--border); }
+.campaign-directory-head h2 { margin:0; font-size:19px; }
+.campaign-directory-head > span { display:grid; place-items:center; min-width:28px; height:28px; border-radius:9px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
 .panel-head h2 { font-size:18px; }
 .count-badge { display:inline-flex; align-items:center; justify-content:center; min-width:25px; min-height:25px; padding:2px 7px; border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
-.campaign-list { display:grid; gap:8px; max-height:calc(100vh - 172px); overflow-y:auto; padding-right:2px; }
-.campaign-item { width:100%; height:128px; min-height:128px; display:grid; gap:4px; padding:10px; overflow:hidden; border:1px solid transparent; border-radius:14px; color:var(--ink); background:transparent; text-align:left; }
-.campaign-item:hover { border-color:var(--border); background:rgba(255,255,255,.72); }
-.campaign-item.active { border-color:rgba(36,87,214,.2); background:linear-gradient(135deg,var(--soft-blue),rgba(255,255,255,.94)); box-shadow:inset 3px 0 0 var(--blue); }
-.campaign-item-top, .campaign-item-stats { display:flex; align-items:center; justify-content:space-between; gap:7px; }
-.campaign-item time { color:var(--subtle); font-size:11px; }
-.campaign-item > strong { overflow:hidden; font-size:13px; line-height:1.45; text-overflow:ellipsis; white-space:nowrap; }
-.campaign-item > small { overflow:hidden; color:var(--muted); font-size:11px; text-overflow:ellipsis; white-space:nowrap; }
-.campaign-item-stats { color:var(--muted); font-size:10px; }
-.campaign-item-stats b { color:var(--ink); font-size:11px; }
-.sale-window-switch { display:grid; gap:8px; padding:13px 3px 2px; margin-top:10px; border-top:1px solid var(--line-soft); }
-.sale-window-switch-head { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:0 4px; }
-.sale-window-switch-head strong { color:var(--ink); font-size:11px; }
-.sale-window-switch-head span { color:var(--subtle); font-size:9px; }
-.sale-window-options { display:grid; gap:7px; }
-.sale-window-option { width:100%; height:58px; min-height:58px; display:grid; gap:2px; padding:5px 10px; overflow:hidden; border:1px solid var(--border); border-radius:12px; color:var(--ink); background:rgba(255,255,255,.64); text-align:left; }
-.sale-window-option:hover { border-color:rgba(36,87,214,.28); background:#fff; }
-.sale-window-option.active { border-color:rgba(36,87,214,.38); background:var(--soft-blue); box-shadow:inset 3px 0 0 var(--blue); }
-.sale-window-option > span { display:flex; align-items:center; justify-content:space-between; gap:8px; }
-.sale-window-option b { font-size:11px; font-variant-numeric:tabular-nums; }
-.sale-window-option em { padding:2px 6px; border-radius:999px; color:var(--muted); background:#edf1f5; font-size:8px; font-style:normal; font-weight:800; white-space:nowrap; }
-.sale-window-option em.running { color:var(--blue); background:var(--soft-blue); }
-.sale-window-option em.pending { color:#9a5c08; background:#fff4df; }
-.sale-window-option em.ended { color:var(--teal); background:var(--soft-teal); }
-.sale-window-option small { color:var(--muted); font-size:10px; }
+.campaign-list { display:grid; gap:4px; max-height:calc(100vh - 172px); overflow-y:auto; padding:10px; }
+.campaign-item { width:100%; min-height:58px; display:grid; grid-template-columns:36px minmax(0,1fr); align-items:center; gap:9px; padding:8px 9px; border:1px solid transparent; border-radius:12px; color:var(--ink); background:transparent; text-align:left; transition:background-color .18s ease,border-color .18s ease,box-shadow .18s ease; }
+.campaign-item:hover { border-color:var(--border); background:rgba(255,255,255,.7); }
+.campaign-item.active { border-color:rgba(36,87,214,.18); background:linear-gradient(135deg,rgba(238,245,255,.96),rgba(242,240,255,.84)); box-shadow:0 7px 18px rgba(36,87,214,.07); }
+.campaign-directory-icon { display:grid; place-items:center; width:36px; height:36px; border-radius:11px; color:var(--blue); background:var(--soft-blue); }
+.campaign-directory-icon svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.campaign-directory-icon.violet { color:var(--violet); background:var(--soft-violet); }
+.campaign-directory-icon.teal { color:var(--teal); background:var(--soft-teal); }
+.campaign-directory-icon.cyan { color:#1687a4; background:rgba(43,187,216,.12); }
+.campaign-item-copy { min-width:0; display:grid; gap:2px; }
+.campaign-item-copy strong,.campaign-item-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.campaign-item-copy strong { font-size:13px; }
+.campaign-item-copy small { color:var(--subtle); font-size:11px; }
+.campaign-tree { min-width:0; }
+.campaign-tree-row { display:grid; grid-template-columns:minmax(0,1fr); align-items:stretch; gap:2px; border-radius:12px; }
+.campaign-tree-row.expandable { grid-template-columns:minmax(0,1fr) 34px; }
+.campaign-tree-row.childActive .campaign-item { color:var(--blue); background:rgba(238,245,255,.62); }
+.campaign-expand { display:grid; place-items:center; width:34px; min-height:44px; padding:0; border:0; border-radius:9px; color:var(--subtle); background:transparent; }
+.campaign-expand:hover { color:var(--blue); background:var(--soft-blue); }
+.campaign-expand svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; transition:transform .18s ease; }
+.campaign-expand svg.expanded { transform:rotate(90deg); }
+.campaign-batches { display:grid; gap:2px; margin:2px 8px 5px 27px; padding-left:13px; border-left:1px solid rgba(36,87,214,.18); }
+.campaign-batches button { width:100%; display:grid; grid-template-columns:8px minmax(0,1fr); align-items:center; gap:8px; min-height:44px; padding:5px 8px; border:0; border-radius:9px; color:var(--muted); background:transparent; text-align:left; }
+.campaign-batches button:hover { color:var(--ink); background:rgba(238,245,255,.58); }
+.campaign-batches button.active { color:var(--blue); background:var(--soft-blue); }
+.batch-dot { width:6px; height:6px; border-radius:50%; background:var(--blue); box-shadow:0 0 0 3px rgba(36,87,214,.09); }
+.campaign-batch-copy { min-width:0; display:grid; gap:1px; }
+.campaign-batch-copy strong,.campaign-batch-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.campaign-batch-copy strong { font-size:11px; }
+.campaign-batch-copy small { color:var(--subtle); font-size:9px; }
 .campaign-status { display:inline-flex; align-items:center; min-height:24px; padding:2px 8px; border-radius:999px; font-size:10px; font-weight:800; white-space:nowrap; }
 .campaign-status.running { color:var(--blue); background:var(--soft-blue); }
 .campaign-status.pending { color:#9a5c08; background:#fff4df; }
@@ -1168,11 +1148,11 @@ onUnmounted(() => {
 .comparison.negative { border-left-color:var(--danger); }
 .comparison.negative strong { color:var(--danger); }
 .lifecycle-card, .manager-panel, .orders-panel { margin:0; }
-.orders-panel { scroll-margin-top:18px; }
+.orders-panel { min-width:0; scroll-margin-top:18px; }
 .orders-panel:focus-visible { outline:2px solid var(--blue); outline-offset:3px; }
 .chart-order-filter { display:flex; align-items:center; gap:8px; margin-top:7px; flex-wrap:wrap; }
 .chart-order-filter span { min-height:30px; display:inline-flex; align-items:center; padding:4px 10px; border:1px solid rgba(36,87,214,.18); border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:11px; font-weight:760; }
-.chart-order-filter button { min-height:44px; padding:6px 10px; border:0; border-radius:9px; color:var(--blue); background:transparent; font:inherit; font-size:11px; font-weight:750; }
+.chart-order-filter button { min-height:44px; padding:6px 10px; border:0; border-radius:9px; color:var(--blue); background:transparent; font:inherit; font-size:11px; font-weight:var(--font-medium); }
 .chart-order-filter button:hover, .chart-order-filter button:focus-visible { background:var(--soft-blue); }
 .chart-order-filter button:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
 .lifecycle-head { align-items:flex-start; }
@@ -1209,14 +1189,14 @@ onUnmounted(() => {
 .orders-head h2 { display:flex; align-items:center; gap:7px; }
 .order-search { position:relative; min-width:240px; max-width:320px; display:flex; flex:0 1 320px; align-items:center; }
 .order-search svg { position:absolute; left:13px; width:20px; height:20px; fill:none; stroke:var(--muted); stroke-width:1.8; stroke-linecap:round; pointer-events:none; }
-.order-search input { width:100%; min-width:0; min-height:44px; padding:9px 38px 9px 42px; border:1px solid var(--border); border-radius:12px; color:var(--ink); background:var(--solid-card,#fff); font:inherit; font-size:13px; }
+.order-search input { width:100%; min-width:0; min-height:44px; padding:9px 8px 9px 42px; border:1px solid var(--border); border-radius:12px; color:var(--ink); background:var(--solid-card,#fff); font:inherit; font-size:12px; }
 .order-search input::placeholder { color:var(--subtle); }
 .order-search input:focus-visible { outline:3px solid rgba(36,87,214,.2); outline-offset:2px; border-color:rgba(36,87,214,.52); }
 .status-refresh { display:flex; flex:0 0 auto; align-items:center; justify-content:flex-end; gap:10px; flex-wrap:wrap; margin-left:auto; }
 .status-refresh > span { color:var(--muted); font-size:10px; }
 .status-refresh > span.error { color:var(--danger); }
 .btn.small { min-width:0; min-height:34px; padding:5px 9px; font-size:11px; }
-.orders-table-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:14px; }
+.orders-table-wrap { position:relative; overflow-x:auto; border:1px solid var(--border); border-radius:14px; }
 table { width:100%; min-width:1030px; border-collapse:collapse; }
 .orders-table { table-layout:fixed; }
 .orders-table.with-owner .order-number-column { width:18%; }
@@ -1234,23 +1214,23 @@ table { width:100%; min-width:1030px; border-collapse:collapse; }
 .orders-table:not(.with-owner) .amount-column { width:10%; }
 .orders-table:not(.with-owner) .placed-time-column { width:16%; }
 .orders-table:not(.with-owner) .action-column { width:8%; }
-th { height:42px; padding:0 11px; color:var(--muted); background:#f2f6fb; text-align:left; font-size:10px; font-weight:760; white-space:nowrap; }
+th { height:42px; padding:0 11px; color:var(--muted); background:#f2f6fb; text-align:left; font-size:10px; font-weight:var(--font-medium); white-space:nowrap; }
 td { height:67px; overflow:hidden; padding:9px 11px; border-top:1px solid var(--line-soft); background:rgba(255,255,255,.45); vertical-align:middle; }
 tbody tr:hover td { background:#f8fbff; }
 .order-main, .cell-stack { min-width:0; display:grid; gap:2px; }
 .order-main > b { font:700 11px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace; white-space:nowrap; }
 .cell-stack b { overflow:hidden; font-size:11px; font-weight:700; text-overflow:ellipsis; white-space:nowrap; }
 .cell-stack small { max-width:230px; overflow:hidden; color:var(--subtle); font-size:10px; text-overflow:ellipsis; white-space:nowrap; }
-.order-status { display:inline-flex; width:max-content; align-items:center; gap:5px; color:var(--muted); font-size:10px; font-weight:730; }
+.order-status { display:inline-flex; width:max-content; align-items:center; gap:5px; color:var(--muted); font-size:10px; font-weight:var(--font-medium); }
 .order-status i { width:6px; height:6px; border-radius:50%; background:currentColor; }
 .order-status.completed { color:var(--teal); }
 .order-status.created { color:var(--blue); }
 .order-status.pending { color:#a86108; }
 .order-status.closed, .order-status.cancelled, .order-status.refunded, .order-status.error { color:var(--danger); }
 .order-status.warning { color:var(--violet); }
-.owner-chip { display:inline-flex; min-height:26px; align-items:center; padding:3px 8px; border:1px solid rgba(36,87,214,.16); border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:10px; font-weight:760; white-space:nowrap; }
+.owner-chip { display:inline-flex; min-height:26px; align-items:center; padding:3px 8px; border:1px solid rgba(36,87,214,.16); border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:10px; font-weight:var(--font-medium); white-space:nowrap; }
 .tabular { font-variant-numeric:tabular-nums; white-space:nowrap; }
-.row-detail { min-width:58px; min-height:34px; display:inline-flex; align-items:center; gap:3px; padding:4px 7px; border:0; border-radius:9px; color:var(--blue); background:transparent; font-size:10px; font-weight:700; white-space:nowrap; }
+.row-detail { min-width:58px; min-height:34px; display:inline-flex; align-items:center; gap:3px; padding:4px 7px; border:0; border-radius:9px; color:var(--blue); background:transparent; font-size:10px; font-weight:var(--font-medium); white-space:nowrap; }
 .row-detail:hover { background:var(--soft-blue); }
 .row-detail svg { width:14px; height:14px; flex:0 0 14px; fill:none; stroke:currentColor; stroke-width:1.9; }
 .orders-footer { min-height:45px; display:flex; align-items:center; justify-content:space-between; gap:12px; padding:7px 2px 0; color:var(--subtle); font-size:10px; }
@@ -1304,8 +1284,6 @@ tbody tr:hover td { background:#f8fbff; }
 /* 审计页字号统一提升；仅改变文字，不调整既有卡片、图表和列表尺寸。 */
 .audit-page { font-size:14px; }
 .audit-page .eyebrow { font-size:12px; }
-.audit-page .page-title h1 { font-size:30px; }
-.freshness { font-size:13px; }
 .analytics-head h2, .breakdown-head h2 { font-size:19px; }
 .analytics-head p:last-child { font-size:12px; }
 .peak-chip small, .time-filter > p, .chart-meta, .chart-meta small,
@@ -1323,16 +1301,9 @@ tbody tr:hover td { background:#f8fbff; }
 .analytics-kpi p { font-size:10px; }
 .rank-index, .rank-main b, .breakdown-row > strong { font-size:11px; }
 .breakdown-row > small { font-size:10px; }
-.metric-card span { font-size:14px; }
-.metric-card strong { font-size:34px; }
-.metric-card small { font-size:13px; }
 .panel-head h2 { font-size:20px; }
 .count-badge { font-size:14px; }
-.campaign-item time, .campaign-item > small, .campaign-item-stats b,
-.sale-window-switch-head strong, .sale-window-option b { font-size:13px; }
-.campaign-item > strong { font-size:15px; }
-.campaign-item-stats, .sale-window-option small, .campaign-status { font-size:12px; }
-.sale-window-switch-head span, .sale-window-option em { font-size:11px; }
+.campaign-status { font-size:12px; }
 .campaign-hero h2 { font-size:26px; }
 .hero-meta, .owner-filter, .btn.small { font-size:13px; }
 .comparison span, .comparison small { font-size:12px; }
@@ -1361,12 +1332,10 @@ tbody tr:hover td { background:#f8fbff; }
   .manager-table-head span:nth-child(4), .manager-row > span:nth-child(4) { display:none; }
 }
 @media (max-width:980px) {
-  .metric-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .audit-workspace { grid-template-columns:1fr; }
   .campaign-panel { position:static; }
   .campaign-list { display:flex; max-height:none; overflow-x:auto; padding-bottom:3px; scroll-snap-type:x mandatory; }
-  .campaign-item { min-width:250px; scroll-snap-align:start; }
-  .sale-window-options { grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); }
+  .campaign-tree { min-width:250px; flex:0 0 250px; scroll-snap-align:start; }
   .campaign-hero { align-items:stretch; flex-direction:column; }
   .comparison { min-width:0; }
   .manager-table-head, .manager-row { grid-template-columns:minmax(150px,1.25fr) repeat(3,minmax(58px,.55fr)) minmax(100px,.8fr); }
@@ -1380,7 +1349,7 @@ tbody tr:hover td { background:#f8fbff; }
 @media (max-width:720px) {
   .order-drawer,.order-drawer.side-left { top:auto; right:0; left:0; bottom:0; width:100%; max-height:88dvh; border-radius:20px 20px 0 0; }
   .order-detail-enter-from,.order-detail-leave-to,.order-drawer.side-left.order-detail-enter-from,.order-drawer.side-left.order-detail-leave-to { transform:translateY(28px); opacity:0; }
-  .page-title, .manager-head, .orders-head, .lifecycle-head { align-items:stretch; flex-direction:column; }
+  .manager-head, .orders-head, .lifecycle-head { align-items:stretch; flex-direction:column; }
   .order-time-panel { min-height:650px; }
   .analytics-head { min-height:110px; flex-direction:column; }
   .peak-chip { width:100%; }
@@ -1392,9 +1361,6 @@ tbody tr:hover td { background:#f8fbff; }
   .metric-mosaic { grid-template-rows:1fr 1fr; }
   .breakdown-panel { height:360px; min-height:360px; max-height:360px; }
   .breakdown-list { height:252px; max-height:252px; }
-  .metric-grid { gap:8px; }
-  .metric-card { min-height:112px; padding:13px; }
-  .metric-card strong { font-size:31px; }
   .metric-icon { width:31px; height:31px; }
   .lifecycle-grid { grid-template-columns:1fr 1fr; }
   .lifecycle-stage:nth-child(2)::after { display:none; }
@@ -1442,7 +1408,6 @@ tbody tr:hover td { background:#f8fbff; }
   .breakdown-row.readonly { grid-template-columns:22px minmax(0,1fr) 39px; }
   .breakdown-row > small { display:none; }
   .breakdown-list.picker { grid-template-columns:1fr; }
-  .metric-grid { grid-template-columns:1fr; }
   .lifecycle-grid { grid-template-columns:1fr; }
   .lifecycle-stage::after { display:none; }
   .manager-row { grid-template-columns:minmax(130px,1.4fr) 55px 82px; }
@@ -1452,4 +1417,5 @@ tbody tr:hover td { background:#f8fbff; }
   .spinning { animation:none; }
   .order-detail-enter-active,.order-detail-leave-active { transition:none; }
 }
+.order-search input::placeholder { font-size: 12px; }
 </style>

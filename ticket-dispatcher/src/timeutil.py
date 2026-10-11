@@ -10,21 +10,6 @@ from datetime import datetime, timezone, timedelta
 CST = timezone(timedelta(hours=8))
 
 
-def now_cst() -> datetime:
-    """当前北京时间（aware datetime）。"""
-    return datetime.now(CST)
-
-
-def epoch_to_cst(epoch: float) -> datetime:
-    """Unix 时间戳 → 北京时间 aware datetime。"""
-    return datetime.fromtimestamp(epoch, tz=CST)
-
-
-def fmt_cst(epoch: float, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
-    """Unix 时间戳 → 北京时间格式化字符串。"""
-    return epoch_to_cst(epoch).strftime(fmt)
-
-
 def parse_cst_str(s: str, fmt: str = "%Y-%m-%d %H:%M:%S") -> float:
     """北京时间格式字符串 → Unix 时间戳。
 

@@ -1269,4 +1269,6 @@ async def push_test(body: dict):
 
 
 # 自动注册
+from .bilibili_follow import router as follow_router
+router.include_router(follow_router)
 register_api_router(router)

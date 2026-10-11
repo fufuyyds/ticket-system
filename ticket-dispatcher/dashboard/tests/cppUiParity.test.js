@@ -22,7 +22,7 @@ test('CPP 管理端保留 B 站工作台的核心视觉结构并覆盖五个板�
   for (const kind of ['console', 'accounts', 'audit', 'revenue', 'management']) {
     assert.match(cpp, new RegExp(`${kind}:`))
   }
-  assert.match(cpp, /<BusinessSwitch/)
+  assert.match(cpp, /<PageHeader/)
   assert.match(cpp, /useSchedulerStore/)
   assert.doesNotMatch(cpp, /api\.workers|api\.accounts\(/)
 })
@@ -65,15 +65,16 @@ test('CPP 登录抽屉不接收管理端保存的账号密码自动填充', () =
   assert.match(cpp, /function openCppLogin\(trigger\)[\s\S]+clearCppLoginFields\(\)/)
 })
 
-test('CPP 账号工具栏和活动分类使用 B 站同款完整尺寸结构', () => {
+test('CPP 账号工具栏和活动分类共用 B 站账号样式', () => {
   const cpp = source('src/components/CppAdminPage.vue')
+  const bili = source('src/components/AccountPanel.vue')
+  const styles = source('src/styles/accountDirectory.css')
   assert.match(cpp, /class="owner-compact-filter"/)
   assert.match(cpp, /v-model="accountOwnerFilter"/)
   assert.match(cpp, /String\(account\.owner_admin_id\) === accountOwnerFilter\.value/)
-  assert.match(cpp, /\.cpp-accounts-page\{--cpp-account-sidebar-width:280px;font-size:inherit\}/)
-  assert.match(cpp, /\.cpp-accounts-page \.cpp-directory-layout\{grid-template-columns:var\(--cpp-account-sidebar-width\) minmax\(0,1fr\)\}/)
-  assert.match(cpp, /\.cpp-accounts-page \.owner-compact-filter svg\{width:15px;height:15px;/)
-  assert.doesNotMatch(cpp, /\.cpp-account-page(?:\{| )/)
+  for (const component of [cpp, bili]) assert.match(component, /<style scoped src="\.\.\/styles\/accountDirectory\.css">/)
+  assert.match(styles, /\.account-directory-layout \{[^}]*grid-template-columns: 280px minmax\(0,1fr\)/)
+  assert.match(styles, /\.owner-compact-filter svg \{ width: 15px; height: 15px;/)
 })
 
 test('CPP 代理筛选也复用超级管理员、一级代理、二级代理的统一目录排序', () => {
@@ -85,20 +86,15 @@ test('CPP 代理筛选也复用超级管理员、一级代理、二级代理的�
   assert.match(cpp, /ownerRoleText\(owner, auth\.state\.user\)/)
 })
 
-test('CPP 账号标题和活动目录逐项复用 B 站行距、字重与数量样式', () => {
+test('CPP 账号标题和活动目录复用同一套结构与样式', () => {
   const cpp = source('src/components/CppAdminPage.vue')
-
-  assert.match(cpp, /class="directory-head directory-side-head"/)
-  assert.match(cpp, /class="directory-list cpp-activity-list activity-list"/)
-  assert.match(cpp, /class="activity-summary activity-summary-copy"/)
-  assert.match(cpp, /class="summary-icon activity-summary-icon"/)
+  const styles = source('src/styles/accountDirectory.css')
+  for (const className of ['directory-side-head','activity-list','activity-summary-copy','activity-summary-icon']) {
+    assert.match(cpp, new RegExp(`class="${className}"`))
+  }
   assert.match(cpp, /note: '所有活动与未归属账号'/)
-  assert.match(cpp, /\.cpp-accounts-page\{--cpp-account-sidebar-width:280px;font-size:inherit\}/)
-  assert.match(cpp, /\.cpp-accounts-page \.activity-summary-copy>span:last-child\{[^}]*display:grid;gap:2px/)
-  assert.match(cpp, /\.cpp-accounts-page \.activity-summary-copy \.eyebrow\{font-size:12px;line-height:1\.15\}/)
-  assert.match(cpp, /\.cpp-accounts-page \.activity-summary-copy h2\{[^}]*font-size:20px;line-height:1\.2/)
-  assert.match(cpp, /\.cpp-accounts-page \.activity-root>b,\.cpp-accounts-page \.activity-main>b\{min-width:24px;color:var\(--muted\);font-size:11px;/)
-  assert.match(cpp, /\.cpp-accounts-page \.activity-root,\.cpp-accounts-page \.activity-main\{width:100%;display:grid;[^}]*align-items:center;gap:9px;/)
+  assert.match(styles, /\.activity-summary-copy h2 \{[^}]*font-size: 20px; line-height: 1\.2/)
+  assert.match(styles, /\.activity-root,\.activity-main \{ width: 100%; display: grid;[^}]*align-items: center; gap: 9px;/)
 })
 
 test('CPP 账号按活动和开抢批次分类并只保留刷新与删除操作', () => {
@@ -108,7 +104,7 @@ test('CPP 账号按活动和开抢批次分类并只保留刷新与删除操作'
   assert.match(cpp, /未归属活动/)
   assert.match(cpp, /accountActivityText\(account\)/)
   const accountTable = cpp.slice(
-    cpp.indexOf('<div v-else class="cpp-account-table">'),
+    cpp.indexOf('<div v-else class="cpp-account-table account-table">'),
     cpp.indexOf('<footer v-if="filteredAccounts.length"'),
   )
   assert.match(accountTable, /title="刷新账号"/)
@@ -389,18 +385,20 @@ test('CPP 两端根节点统一约束 SVG 为无填充轮廓，覆盖 scoped 和
   const admin = source('src/components/CppAdminPage.vue')
   const publicCss = source('src/cpp.css')
   const outlineRule = /fill:none;stroke:currentColor;stroke-width:1\.9;stroke-linecap:round;stroke-linejoin:round/
-  assert.match(admin, /\.cpp-business-page :deep\(svg\)/)
+  assert.match(admin, /\.cpp-business-page:not\(\.account-page\) :deep\(svg\)/)
   assert.match(admin, outlineRule)
-  assert.match(publicCss, /\.choice-icon svg/)
-  assert.match(publicCss, /\.choice-icon svg\{[^}]*fill:none;stroke:currentColor/)
+  assert.match(source('src/components/CppPublicPortal.vue'), /class="catalog-ticket-icon"/)
+  assert.match(publicCss, /\.catalog-ticket-icon svg\{[^}]*fill:none;stroke:currentColor/)
 })
 
 test('CPP 管理端字体、图标与组件密度使用 B 站同款视觉规格', () => {
   const cpp = source('src/components/CppAdminPage.vue')
-  assert.match(cpp, /:class="`cpp-\$\{pageKind\}-page`"/)
+  const pageHeader = source('src/components/PageHeader.vue')
+  assert.match(cpp, /:class="\[`cpp-\$\{pageKind\}-page`, \{ \'account-page\': pageKind === \'accounts\' \}\]"/)
   assert.match(cpp, /\.cpp-business-page\{[^}]*font-size:14px;[^}]*line-height:1\.55/)
-  assert.match(cpp, /\.cpp-console-page \.title-actions svg\{width:18px;height:18px\}/)
-  assert.match(cpp, /\.scope-icon svg\{width:16px;height:16px\}/)
+  assert.match(cpp, /<PageHeader/)
+  assert.match(pageHeader, /\.page-header-actions :deep\(svg\) \{ width: 18px; height: 18px;/)
+  assert.match(cpp, /\.cpp-console-page \.campaign-scope-icon svg\{width:16px;height:16px/)
   assert.match(cpp, /\.metric-icon\{width:36px;height:36px/)
   assert.match(cpp, /\.metric-icon svg\{width:18px;height:18px/)
   assert.match(cpp, /\.icon-action\{width:32px;min-width:32px;height:32px;min-height:32px/)
@@ -438,7 +436,7 @@ test('CPP 控制台筛选和批量操作直接复用 B 站的结构与尺寸', (
     /\.cpp-business-page \.sr-only\{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect\(0,0,0,0\);white-space:nowrap;border:0\}/,
   )
   assert.match(cpp, /\.cpp-console-page \.instance-request-search svg\{[^}]*width:18px;height:18px;[^}]*pointer-events:none/)
-  assert.match(cpp, /\.cpp-console-page \.instance-request-search input\{[^}]*min-height:44px;[^}]*padding:9px 34px 9px 38px;[^}]*border-radius:12px/)
+  assert.match(cpp, /\.cpp-console-page \.instance-request-search input\{[^}]*min-height:44px;[^}]*padding:9px 8px 9px 38px;[^}]*border-radius:12px/)
   assert.match(cpp, /\.cpp-console-page \.request-control-card \.instance-filter-bar\{grid-template-columns:minmax\(0,1fr\) 132px;gap:8px\}/)
   assert.match(cpp, /\.cpp-console-page \.request-control-card \.instance-request-search input,[^}]*min-height:40px;font-size:12px/)
   assert.match(cpp, /\.cpp-console-page \.redesigned-control-layout \.instance-tools\{[^}]*gap:16px/)
@@ -447,33 +445,36 @@ test('CPP 控制台筛选和批量操作直接复用 B 站的结构与尺寸', (
   assert.match(cpp, /\.cpp-console-page \.console-bulk-btn\{min-height:44px\}\}/)
 })
 
-test('CPP 用户端继承 B 站用户端的完整系统字体栈', () => {
+test('CPP 用户端与 B 站共用字体配置', () => {
   const cpp = source('src/components/CppPublicPortal.vue')
-  assert.match(cpp, /BlinkMacSystemFont/)
+  assert.match(cpp, /font-family:\s*var\(--font-ui\)/)
+  assert.match(source('src/styles/typography.css'), /Noto Sans SC Variable/)
+  assert.match(source('src/cpp-main.js'), /styles\/typography\.css/)
+  assert.match(source('src/public-main.js'), /styles\/typography\.css/)
   assert.match(cpp, /font-size:\s*15px/)
   assert.match(cpp, /line-height:\s*1\.48/)
 })
 
-test('业务切换器由管理端外壳固定在统一的标题区中间位置', () => {
+test('业务切换器跟随共用页面头部排列，外壳不再使用悬浮定位', () => {
   const app = source('src/App.vue')
-  assert.match(app, /import BusinessSwitch from ['"]\.\/components\/BusinessSwitch\.vue['"]/)
-  assert.match(app, /class="business-switch-dock"[^>]*><BusinessSwitch\s*\/>/)
-  assert.match(app, /\.business-switch-dock\s*\{[^}]*position:\s*absolute;[^}]*left:\s*50%;[^}]*transform:\s*translateX\(-50%\)/s)
-  assert.match(app, /\.page-title\s+\.business-switch\s*\{\s*display:\s*none;/)
+  const header = source('src/components/PageHeader.vue')
+  assert.match(header, /<BusinessSwitch\s*\/>/)
+  assert.doesNotMatch(app, /business-switch-dock/)
+  assert.match(header, /grid-template-areas: "identity business actions"/)
 })
 
-test('CPP 五个管理页的主标题英文、中文字号与 B 站业务完全同源', () => {
+test('CPP 五个管理页的中文标题与 B 站业务完全同源', () => {
   const cpp = source('src/components/CppAdminPage.vue')
   const expectedMeta = [
-    "console: { eyebrow: 'Console / Live dispatch', title: '抢票申请工作台'",
+    "console: { eyebrow: 'Console / Live dispatch', title: '任务调度'",
     "accounts: { eyebrow: 'Accounts', title: '账号管理'",
-    "audit: { eyebrow: 'Audit / Campaign review', title: '抢票活动复盘中心'",
-    "revenue: { eyebrow: 'Revenue / Activity accounting', title: '活动收益中心'",
-    "management: { eyebrow: 'Administration', title: '管理系统'",
+    "audit: { eyebrow: 'Audit / Campaign review', title: '活动复盘'",
+    "revenue: { eyebrow: 'Revenue / Activity accounting', title: '收益看板'",
+    "management: { eyebrow: 'Administration', title: '管理中心'",
   ]
   for (const marker of expectedMeta) assert.ok(cpp.includes(marker), `缺少 B 站同款标题：${marker}`)
-  assert.match(cpp, /:class="\[`cpp-\$\{pageKind\}-title`, `\$\{pageKind\}-title`\]"/)
-  assert.match(cpp, /\.cpp-management-page \.cpp-title-line h1\{[^}]*font-size:clamp\(25px,2\.2vw,32px\)/)
+  assert.match(cpp, /<PageHeader :title="pageMeta\.title"/)
+  assert.match(source('src/components/PageHeader.vue'), /font-size: 28px/)
   assert.doesNotMatch(cpp, /eyebrow:\s*'CPP\s*\//)
 })
 
@@ -495,6 +496,6 @@ test('CPP 管理系统直接复用 B 站管理组件并共享代理与闲鱼账�
   assert.match(management, /business\.value === ['"]cpp['"].*api\.cppEventInfo/s)
   assert.match(management, /business\.value === ['"]cpp['"].*api\.cppTicketCatalog/s)
   assert.match(orderGap, /business:\s*\{[^}]*default:\s*['"]bilibili['"]/s)
-  assert.match(orderGap, /api\.cppBootstrap\(\)/)
+  assert.match(orderGap, /store\.refreshCpp\(\{ force \}\)/)
   assert.match(orderGap, /business:\s*props\.business/)
 })

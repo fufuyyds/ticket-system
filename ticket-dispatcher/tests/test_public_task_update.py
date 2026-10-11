@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 from src import api as api_mod
 from src import cloud as cloud_mod
-from src.json_store import save_json_file
+from src.json_store import load_json_file, save_json_file
 from src.models import AttemptResult, Buyer, ControlSignal, Job
 from src.store import Store
 
@@ -862,7 +862,7 @@ def test_normalize_released_public_tasks_repairs_active_status(
 
     changed = api_mod._normalize_released_public_tasks(now=456.0)
 
-    persisted = api_mod.load_json_file(str(tasks_path), [])
+    persisted = load_json_file(str(tasks_path), [])
     assert changed == 1
     assert persisted[0]["status"] == "terminated"
     assert persisted[0]["reason"] == "manual_cloud_release"
@@ -932,6 +932,14 @@ def test_expired_worker_heartbeat_is_always_offline(monkeypatch):
 
     monkeypatch.setattr(api_mod, "_bus", FakeBus())
     monkeypatch.setattr(api_mod, "_worker_configs", {})
+    monkeypatch.setattr(api_mod, "_deleted_workers", set())
+    # 云 Worker 只有关联活动申请才会出现在列表中，先补齐任务再检查心跳过期。
+    monkeypatch.setattr(api_mod, "_public_task_snapshot", lambda: [{
+        "task_id": "heartbeat-task",
+        "worker_id": "cloud-worker-1",
+        "status": "running",
+        "owner_admin_id": 7,
+    }])
     monkeypatch.setattr(api_mod.time, "time", lambda: 1000.0)
 
     worker = api_mod.list_workers()["cloud-worker-1"]
@@ -1602,7 +1610,7 @@ def test_auto_release_merge_does_not_resurrect_terminated_task(tmp_path, monkeyp
         },
     )
 
-    updated = api_mod.load_json_file(str(tasks_path), [])[0]
+    updated = load_json_file(str(tasks_path), [])[0]
     assert updated["status"] == "terminated"
     assert updated["reason"] == "manual_cloud_release"
     assert updated["cloud"]["released_at"] == 2

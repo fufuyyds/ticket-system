@@ -13,7 +13,6 @@ import asyncio
 import concurrent.futures
 import functools
 import hashlib
-import io
 import json
 import logging
 import os
@@ -22,7 +21,6 @@ import secrets
 import shutil
 import threading
 import time
-import zipfile
 from contextlib import asynccontextmanager, contextmanager
 from typing import Optional
 
@@ -33,8 +31,6 @@ from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
 from .bus import Bus, get_bus
-from .browser_launch import BrowserLaunchGrantStore
-from .json_store import load_json_file
 from .paths import (
     ACCOUNTS_PATH,
     DASHBOARD_ADMIN_ASSETS,
@@ -49,7 +45,6 @@ from .paths import (
 )
 from .platform.ticket_catalog import (
     build_event_view as _build_event_view,
-    sale_flag_number as _sale_flag_number,
     ticket_limit_reason as _ticket_limit_reason,
     ticket_max_per_order as _ticket_max_per_order,
     ticket_selectable as _ticket_selectable,
@@ -347,13 +342,8 @@ _public_rate_limiter = PublicRateLimiter(
         "/cpp/public/tasks/query": _positive_env_int(
             "PUBLIC_RATE_LIMIT_QUERY", 30
         ),
-        "/browser-helper/exchange": _positive_env_int(
-            "BROWSER_HELPER_EXCHANGE_RATE_LIMIT",
-            30,
-        ),
-        "/browser-helper/download/windows": _positive_env_int(
-            "BROWSER_HELPER_DOWNLOAD_RATE_LIMIT",
-            10,
+        "/browser-extension/download": _positive_env_int(
+            "BROWSER_EXTENSION_DOWNLOAD_RATE_LIMIT", 10,
         ),
     },
 )
@@ -398,10 +388,6 @@ _admin_auth_rate_limiter = PublicRateLimiter(
         ),
         "/auth/refresh": _positive_env_int("ADMIN_AUTH_RATE_LIMIT_REFRESH", 120),
     },
-)
-
-_browser_launch_grants = BrowserLaunchGrantStore(
-    ttl_seconds=_positive_env_int("BROWSER_LAUNCH_TICKET_TTL_SECONDS", 60),
 )
 
 
@@ -1121,10 +1107,6 @@ def _visible_task(task: dict, user: dict) -> bool:
     return _can_access_owner(user, _task_owner_id(task))
 
 
-def _decorate_owner(item: dict, user: dict) -> dict:
-    return _decorate_owners([item], user)[0]
-
-
 def _decorate_owners(items: list[dict], user: dict) -> list[dict]:
     """批量补充归属信息，避免任务卡片数量放大 SQLite 连接数。"""
     results = []
@@ -1272,6 +1254,15 @@ def _install_dashboard_routes(application: FastAPI) -> None:
         if os.path.commonpath([dist_root, requested]) == dist_root and os.path.isfile(requested):
             return FileResponse(requested)
 
+        # 仅已知网页路由回退到 Vue，已删除或拼错的 API 地址应返回未找到。
+        navigation_path = "/" + full_path.strip("/")
+        if navigation_path == "/ticket-fufu":
+            navigation_path = "/"
+        elif navigation_path.startswith("/ticket-fufu/"):
+            navigation_path = navigation_path.removeprefix("/ticket-fufu")
+        if navigation_path not in _ADMIN_DASHBOARD_PATHS:
+            raise HTTPException(404, "页面不存在")
+
         index_path = os.path.join(DASHBOARD_ADMIN_DIST, "index.html")
         if os.path.isfile(index_path):
             return FileResponse(index_path, headers={"Cache-Control": "no-store"})
@@ -1395,7 +1386,7 @@ async def auth_middleware(request: Request, call_next):
     client_id = _public_client_id(request)
     if _admin_dashboard_navigation(request):
         return _dashboard_index_response()
-    if path.startswith("/public/") or path.startswith("/cpp/public/") or path.startswith("/browser-helper/"):
+    if path.startswith("/public/") or path.startswith("/cpp/public/") or path == "/browser-extension/download":
         decision = _public_rate_limiter.check(
             path,
             client_id,
@@ -2325,41 +2316,6 @@ def public_logout(body: dict):
     return {"status": "ok"}
 
 
-def _create_public_worker(
-    uid: int | str = "", program: str = "bhyg", owner_admin_id: int = 0
-) -> str:
-    """为公开用户任务创建一个一次性本地 worker，并在单机模式立即启动。"""
-    from .bus import InMemoryBus
-    from .config import save_worker_decl
-
-    if not _bus:
-        raise HTTPException(503, "服务未就绪")
-    if not isinstance(_bus, InMemoryBus):
-        raise HTTPException(503, "当前运行模式无法在 API 进程内自动创建抢票 worker，请改用单机模式或预先启动远程 worker")
-
-    for _ in range(5):
-        worker_id = f"public-worker-{uid or 'user'}-{int(time.time() * 1000)}-{secrets.token_hex(2)}"
-        if worker_id not in _worker_configs:
-            break
-    else:
-        raise HTTPException(500, "生成 worker_id 失败，请重试")
-
-    save_worker_decl({
-        "worker_id": worker_id,
-        "program": _normalize_ticket_program(program),
-        "max_slots": 1,
-        "public_ip": "",
-        "owner_admin_id": int(owner_admin_id or _legacy_owner_id()),
-    })
-    _reload_worker_configs()
-    local_started = worker_id in _worker_configs and _start_local_worker(_worker_configs[worker_id])
-    if not local_started:
-        raise HTTPException(503, "自动创建 worker 失败")
-    if _bus:
-        _bus.publish({"type": "worker_declared", "worker_id": worker_id, "source": "public_task"})
-    return worker_id
-
-
 REVIEW_PUBLIC_TASK_STATUSES = {
     "pending_review", "approved", "provision_queued", "provisioning", "worker_booting",
     "dispatching", "provision_failed", "dispatch_failed", "rejected",
@@ -3245,25 +3201,6 @@ def _drop_public_task_job(task: dict) -> bool:
 
 def _remove_public_task_record(task_id: str) -> bool:
     return PublicTaskRepository(PUBLIC_TASKS_PATH).remove(task_id)
-
-
-def _select_public_worker(program: str = "bhyg") -> str:
-    target_program = _normalize_ticket_program(program)
-    workers = list_workers()
-    candidates = []
-    for worker_id, worker in workers.items():
-        if (worker.get("program") or "").lower() != target_program:
-            continue
-        if worker.get("paused") or worker.get("status") == "offline":
-            continue
-        max_slots = int(worker.get("max_slots") or 1)
-        busy_slots = int(worker.get("busy_slots") or 0)
-        if busy_slots < max_slots:
-            candidates.append((busy_slots, worker_id))
-    if not candidates:
-        raise HTTPException(503, f"当前没有可用的 {target_program} worker，请稍后再试")
-    candidates.sort()
-    return candidates[0][1]
 
 
 def _ensure_cloud_redis_firewall(client, target: dict, cloud: dict) -> None:
@@ -4228,36 +4165,6 @@ def admin_dispatch_public_task(task_id: str, request: Request = None):
     if target.get("status") in TERMINAL_PUBLIC_TASK_STATUSES or target.get("status") == "success":
         raise HTTPException(409, "该任务已结束，不能重新派发")
     return _replace_public_task_cloud_server(target)
-
-
-def _legacy_dispatch_public_task(task_id: str):
-    """保留旧派发逻辑，便于内部兼容；前端重新派发不再走这个等待原 worker 的流程。"""
-    target = _find_public_task(task_id)
-    if target.get("status") in TERMINAL_PUBLIC_TASK_STATUSES:
-        raise HTTPException(409, "该任务已终止，不能派发")
-    if target.get("job_id"):
-        return {"status": "ok", "message": "该任务已派发", "task": _decorate_public_tasks([target])[0]}
-    worker_id = target.get("worker_id", "")
-    if not worker_id:
-        raise HTTPException(400, "该申请还没有绑定云 worker，请先审核通过")
-    worker = list_workers().get(worker_id)
-    if not worker or worker.get("status") == "offline":
-        target["status"] = "worker_booting"
-        target["updated_at"] = time.time()
-        _upsert_public_task(target)
-        raise HTTPException(409, "云 worker 尚未连接 Redis，请稍后重试派发")
-    target["status"] = "dispatching"
-    target["updated_at"] = time.time()
-    _upsert_public_task(target)
-    try:
-        assigned = _dispatch_public_task_to_worker(target, worker_id)
-    except Exception as exc:  # noqa: BLE001
-        target["status"] = "dispatch_failed"
-        target["dispatch_error"] = str(exc)
-        target["updated_at"] = time.time()
-        _upsert_public_task(target)
-        raise
-    return {"status": "ok", "message": "已派发到云 worker", "assigned": assigned, "task": _decorate_public_tasks([target])[0]}
 
 
 @app.post("/admin/public-tasks/approve-all")
@@ -5643,133 +5550,48 @@ def list_accounts(request: Request):
     )
 
 
-@app.post("/accounts/{account_id}/browser-launch")
-def issue_account_browser_launch(account_id: str, request: Request):
-    """为本机助手签发短时、一次性的账号启动凭证。"""
+@app.post("/accounts/{account_id}/browser-extension-launch")
+def issue_account_extension_launch(account_id: str, body: dict, request: Request):
+    """网页取得加密启动资料；登录 Cookie 只在扩展中解密。"""
     from .config import load_account
+    from .browser_extension import encrypt_extension_launch
 
     account_id = _canonical_account_id(account_id)
+    actor = require_account_access(request, account_id)
     account = load_account(account_id)
     if not account:
         raise HTTPException(404, "账号不存在")
-    actor = require_account_access(request, account_id)
     cookie = _cookie_export(account.cookie or {})
-    if not cookie.get("SESSDATA"):
-        raise HTTPException(400, "账号 Cookie 不完整，请重新登录")
-    if str(getattr(account, "cookie_status", "") or "") in {"invalid", "missing"}:
-        raise HTTPException(400, "账号 Cookie 已失效，请重新登录")
-    owner_id = int(account.owner_admin_id or _legacy_owner_id())
-    ticket, _grant = _browser_launch_grants.issue(
-        account_id=account_id,
-        account_owner_id=owner_id,
-        actor_id=int(actor["id"]),
-    )
-    log.info(
-        "签发本机浏览器启动凭证: account=%s actor=%s ttl=%ss",
-        account_id,
-        actor["id"],
-        _browser_launch_grants.ttl_seconds,
-    )
-    return {
-        "ticket": ticket,
-        "expires_in": _browser_launch_grants.ttl_seconds,
-        "account_id": account_id,
-        "username": account.username,
+    if not cookie.get("SESSDATA") or str(getattr(account, "cookie_status", "") or "") in {"invalid", "missing"}:
+        raise HTTPException(400, "账号 Cookie 已失效或不完整，请重新登录")
+    payload = {
+        "account": {"id": account_id, "uid": str(account.uid or ""), "username": account.username},
+        "cookies": [
+            {"name": name, "value": value, "domain": ".bilibili.com", "path": "/",
+             "secure": True, "httpOnly": name == "SESSDATA", "sameSite": "Lax"}
+            for name, value in cookie.items() if value
+        ],
+        "start_url": "https://www.bilibili.com/",
     }
+    try:
+        encrypted = encrypt_extension_launch(
+            payload, public_key=body.get("public_key"), challenge=body.get("challenge"),
+        )
+    except ValueError as error:
+        raise HTTPException(400, str(error)) from None
+    log.info("签发 Edge 扩展加密启动资料: account=%s actor=%s", account_id, actor["id"])
+    return JSONResponse(content=encrypted, headers={"Cache-Control": "no-store"})
 
 
-@app.post("/browser-helper/exchange")
-def exchange_browser_launch(body: dict):
-    """本机助手使用一次性凭证兑换启动资料；该接口不接受管理端 Token。"""
-    from .config import load_account
-
-    ticket = str((body or {}).get("ticket") or "").strip()
-    if not re.fullmatch(r"[A-Za-z0-9_-]{32,256}", ticket):
-        raise HTTPException(401, "启动凭证无效或已过期，请返回账号页面重试")
-    grant = _browser_launch_grants.consume(ticket)
-    if not grant:
-        raise HTTPException(401, "启动凭证无效或已过期，请返回账号页面重试")
-    account = load_account(grant.account_id)
-    current_owner_id = int(
-        getattr(account, "owner_admin_id", 0) or _legacy_owner_id()
-    ) if account else 0
-    if not account or current_owner_id != grant.account_owner_id:
-        raise HTTPException(401, "账号资料已变化，请返回账号页面重试")
-    cookie = _cookie_export(account.cookie or {})
-    if not cookie.get("SESSDATA"):
-        raise HTTPException(401, "账号 Cookie 不完整，请重新登录")
-    cookies = [
-        {
-            "name": name,
-            "value": value,
-            "domain": ".bilibili.com",
-            "path": "/",
-            "secure": True,
-            "httpOnly": name == "SESSDATA",
-            "sameSite": "Lax",
-        }
-        for name, value in cookie.items()
-        if value
-    ]
-    log.info(
-        "本机浏览器启动凭证已兑换: account=%s actor=%s",
-        grant.account_id,
-        grant.actor_id,
-    )
-    return JSONResponse(
-        content={
-            "account": {
-                "id": grant.account_id,
-                "uid": str(account.uid or ""),
-                "username": account.username,
-            },
-            "cookies": cookies,
-            "start_url": "https://www.bilibili.com/",
-        },
+@app.get("/browser-extension/download")
+def download_edge_extension():
+    """公开下载扩展代码；包中不包含任何账号、私钥或本机运行资料。"""
+    path = os.path.join(ROOT, "browser-extension", "dist", "ticket-bilibili-edge.zip")
+    if not os.path.isfile(path):
+        raise HTTPException(503, "Edge 扩展安装包暂不可用，请联系管理员") from None
+    return FileResponse(
+        path, media_type="application/zip", filename="ticket-bilibili-edge.zip",
         headers={"Cache-Control": "no-store"},
-    )
-
-
-@app.get("/browser-helper/download/windows")
-def download_browser_helper_windows():
-    """下载不含任何账号资料的 Windows 本机助手安装包。"""
-    helper_root = os.path.join(ROOT, "browser-helper")
-    files = (
-        "helper.py",
-        "requirements.txt",
-        "install-windows.ps1",
-        "start-install.cmd",
-        "uninstall-windows.ps1",
-        "README.txt",
-    )
-    archive = io.BytesIO()
-    with zipfile.ZipFile(
-        archive,
-        mode="w",
-        compression=zipfile.ZIP_DEFLATED,
-        compresslevel=9,
-    ) as bundle:
-        for name in files:
-            path = os.path.join(helper_root, name)
-            if not os.path.isfile(path):
-                raise HTTPException(503, "本机助手安装包暂不可用")
-            with open(path, "rb") as source:
-                payload = source.read()
-            if name.endswith((".cmd", ".ps1")):
-                text = payload.decode("utf-8").replace("\r\n", "\n")
-                payload = text.replace("\n", "\r\n").encode(
-                    "utf-8-sig" if name.endswith(".ps1") else "utf-8"
-                )
-            bundle.writestr(f"ticket-bilibili-helper/{name}", payload)
-    return Response(
-        content=archive.getvalue(),
-        media_type="application/zip",
-        headers={
-            "Cache-Control": "no-store",
-            "Content-Disposition": (
-                'attachment; filename="ticket-bilibili-helper-windows.zip"'
-            ),
-        },
     )
 
 
@@ -6069,6 +5891,78 @@ def get_bhyg_runtime_settings(request: Request):
         raise HTTPException(403, "全局运行参数仅超级管理员可以查看")
     from .config import load_bhyg_settings
     return load_bhyg_settings()
+
+
+def _cloud_settings_admin(request: Request) -> dict:
+    user = _request_admin(request)
+    if user.get("role") != "super_admin":
+        raise HTTPException(403, "服务器配置仅超级管理员可以管理")
+    return user
+
+
+def _cloud_settings_call(operation):
+    from .cloud import AliyunApiError
+    from .cloud_settings import CloudSettingsConflict
+    import httpx
+    try:
+        return JSONResponse(operation(), headers={"Cache-Control": "no-store"})
+    except CloudSettingsConflict as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except AliyunApiError as exc:
+        # 不回传签名请求、AccessKey 或厂商可能包含敏感信息的完整报错。
+        raise HTTPException(400, f"阿里云查询失败（{exc.code}），请检查账号权限和所选资源") from exc
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except httpx.HTTPError as exc:
+        raise HTTPException(502, "阿里云连接失败，请稍后重试") from exc
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc)) from exc
+
+
+@app.get("/admin/cloud/settings")
+def get_cloud_server_settings(request: Request):
+    _cloud_settings_admin(request)
+    from .cloud_settings import CloudSettingsRepository
+    return _cloud_settings_call(lambda: CloudSettingsRepository().snapshot())
+
+
+@app.post("/admin/cloud/options")
+def query_cloud_server_options(body: dict, request: Request):
+    _cloud_settings_admin(request)
+    from .cloud_resources import list_cloud_options
+    from .cloud_settings import CloudSettingsRepository
+    return _cloud_settings_call(lambda: {"options": list_cloud_options(
+        CloudSettingsRepository().candidate(body), str(body.get("resource") or ""),
+        vpc_id=str(body.get("vpc_id") or ""),
+    )})
+
+
+@app.post("/admin/cloud/settings")
+def save_cloud_server_settings(body: dict, request: Request):
+    user = _cloud_settings_admin(request)
+    from .cloud_resources import validate_cloud_resources
+    from .cloud_settings import CloudSettingsRepository
+    def save():
+        result = CloudSettingsRepository().save(body, validate_resources=validate_cloud_resources)
+        _record_admin_operation("cloud_settings_saved", label="服务器配置",
+                                detail=f"更新阿里云创建配置：{result['settings']['region_id']} / {result['settings']['instance_type']}",
+                                owner_admin_id=int(user["id"]))
+        return result
+    return _cloud_settings_call(save)
+
+
+@app.post("/admin/cloud/accounts/activate")
+def activate_cloud_server_account(body: dict, request: Request):
+    user = _cloud_settings_admin(request)
+    from .cloud_resources import validate_cloud_resources
+    from .cloud_settings import CloudSettingsRepository
+    def activate():
+        result = CloudSettingsRepository().activate(body, validate_resources=validate_cloud_resources)
+        _record_admin_operation("cloud_account_activated", label="服务器配置",
+                                detail=f"切换阿里云账号：{result['account_name']} / {result['settings']['region_id']}",
+                                owner_admin_id=int(user["id"]))
+        return result
+    return _cloud_settings_call(activate)
 
 
 @app.get("/admin/push/settings")

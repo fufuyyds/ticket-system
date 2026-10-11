@@ -577,11 +577,6 @@ function saleDateValue(item) {
   return typeof item === 'string' ? item : String(item.date || item.sale_date || '')
 }
 
-function saleDateLabel(item) {
-  if (!item || typeof item === 'string') return item || ''
-  return item.name || item.date || item.sale_date || ''
-}
-
 function screenKey(screen) {
   return [screen.sale_date || '', screen.screen_id].join(':')
 }
@@ -1140,15 +1135,6 @@ function isConfigValid(cfg, idBind = eventIdBind.value) {
   return cfg.buyer_ids.length > 0 && cfg.buyer_ids.length <= configLimit(cfg)
 }
 
-function addConfig() {
-  configs.value.push(emptyConfig())
-}
-
-function removeConfig(index) {
-  if (configs.value.length <= 1) return
-  configs.value.splice(index, 1)
-}
-
 function configSummary(cfg) {
   if (!cfg.screen_id || !cfg.sku_id) return '未选择票务'
   const ticket = [
@@ -1508,7 +1494,7 @@ button:focus-visible, input:focus-visible, select:focus-visible {
   color: #096f68;
   background: rgba(15, 159, 143, .12);
   font-size: 12px;
-  font-weight: 760;
+  font-weight: var(--font-medium);
   white-space: nowrap;
 }
 .tag { color: #31506e; background: var(--soft); }
@@ -1622,12 +1608,6 @@ h4 { font-size: 14px; line-height: 1.3; }
 .qr-login-body h2 {
   font-size: 16px;
 }
-.sms-helper {
-  margin-top: 5px;
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 600;
-}
 .sms-field {
   width: 100%;
   margin: 0;
@@ -1665,7 +1645,6 @@ h4 { font-size: 14px; line-height: 1.3; }
   min-height: 44px;
   white-space: nowrap;
 }
-.sms-helper,
 .sms-login-body .login-msg {
   text-align: center;
 }
@@ -1707,7 +1686,7 @@ h4 { font-size: 14px; line-height: 1.3; }
   color: var(--ink);
   background: #fff;
   font-size: 14px;
-  font-weight: 780;
+  font-weight: var(--font-semibold);
   transition: transform .16s ease, border-color .16s ease, background .16s ease;
 }
 .btn:hover { border-color: rgba(44, 115, 232, .42); }
@@ -1721,7 +1700,6 @@ h4 { font-size: 14px; line-height: 1.3; }
   box-shadow: 0 14px 28px rgba(44, 115, 232, .2);
 }
 .btn.small { min-height: 38px; padding: 7px 11px; font-size: 13px; }
-.icon-btn { min-height: 34px; padding: 6px 10px; font-size: 12px; border-radius: 10px; }
 .login-action { max-width: 320px; }
 .mini-actions {
   display: flex;
@@ -1760,7 +1738,7 @@ h4 { font-size: 14px; line-height: 1.3; }
   margin-bottom: 10px;
   color: var(--muted);
   font-size: 13px;
-  font-weight: 760;
+  font-weight: var(--font-medium);
 }
 .required {
   color: var(--danger);
@@ -1774,6 +1752,7 @@ h4 { font-size: 14px; line-height: 1.3; }
   border-radius: 14px;
   color: var(--ink);
   background: #fff;
+  font-weight: 400;
 }
 .form-line {
   display: grid;
@@ -1879,10 +1858,6 @@ h4 { font-size: 14px; line-height: 1.3; }
   border: 1px solid var(--line);
   border-radius: 16px;
   background: rgba(255, 255, 255, .72);
-}
-.config-actions {
-  display: flex;
-  gap: 6px;
 }
 .sku-group { display: grid; gap: 7px; }
 .sku-group h4 { color: #41546f; }

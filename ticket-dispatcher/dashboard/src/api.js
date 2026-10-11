@@ -20,14 +20,6 @@ function absoluteApiBase() {
   return base.href.replace(/\/$/, '')
 }
 
-function browserHelperUri(ticket) {
-  const query = new URLSearchParams({
-    ticket: String(ticket || ''),
-    api: absoluteApiBase(),
-  })
-  return `ticket-bili://open?${query.toString()}`
-}
-
 function headers() {
   const result = { 'Content-Type': 'application/json' }
   const token = accessToken()
@@ -176,7 +168,6 @@ export const api = {
       clearAuthSession()
     }
   },
-  authMe: () => get('/auth/me'),
   authWsTicket: () => post('/auth/ws-ticket', {}),
   authPresence: (clientId, active, { keepalive = false } = {}) => request('/auth/presence', {
     method: 'POST',
@@ -185,13 +176,14 @@ export const api = {
   }, false),
   adminUsers: () => get('/auth/admin/users'),
   adminManagementUsers: () => get('/auth/admin/management-users'),
-  adminInvitationCode: () => get('/auth/invitation-code'),
+  cloudServerSettings: () => get('/admin/cloud/settings'),
+  cloudServerOptions: body => post('/admin/cloud/options', body),
+  saveCloudServerSettings: body => post('/admin/cloud/settings', body),
+  activateCloudServerAccount: body => post('/admin/cloud/accounts/activate', body),
   adminUserUpdate: (id, data) => patch(`/auth/admin/users/${encodeURIComponent(id)}`, data),
   adminUserDelete: id => del(`/auth/admin/users/${encodeURIComponent(id)}`),
   adminAuthorizationCodeSet: (id, code) => put(`/auth/admin/users/${encodeURIComponent(id)}/authorization-code`, { code }),
   adminAuthorizationCodeToggle: (id, enabled) => patch(`/auth/admin/users/${encodeURIComponent(id)}/authorization-code`, { enabled }),
-  adminAccountOwnerUpdate: (id, ownerAdminId) => patch(`/admin/accounts/${encodeURIComponent(id)}/owner`, { owner_admin_id: ownerAdminId }),
-  adminAccountActivityUpdate: (id, projectId) => patch(`/admin/accounts/${encodeURIComponent(id)}/activity`, { project_id: projectId }),
   adminTicketCatalog: () => get('/admin/ticket-catalog'),
   adminTicketCatalogCreate: data => post('/admin/ticket-catalog', data),
   adminTicketCatalogRename: (projectId, displayName) => patch(`/admin/ticket-catalog/${encodeURIComponent(projectId)}`, { display_name: displayName }),
@@ -206,7 +198,6 @@ export const api = {
   cppTaskAction: (id, data) => post(`/cpp/admin/tasks/${encodeURIComponent(id)}/action`, data),
   cppTaskDelete: id => del(`/cpp/admin/tasks/${encodeURIComponent(id)}`),
   cppTaskLogs: id => get(`/cpp/admin/tasks/${encodeURIComponent(id)}/logs`),
-  cppAccountLogs: id => get(`/cpp/admin/accounts/${encodeURIComponent(id)}/logs`),
   cppEventInfo: id => get(`/cpp/admin/events/${encodeURIComponent(id)}`),
   cppTicketCatalog: () => get('/cpp/admin/ticket-catalog'),
   cppTicketCatalogCreate: data => post('/cpp/admin/ticket-catalog', data),
@@ -215,12 +206,7 @@ export const api = {
 
   workers:      () => get('/workers'),
   worker:       (id) => get(`/workers/${id}`),
-  workerCreate: (data) => post('/workers', data),
   workerDelete: (id) => del(`/workers/${id}`),
-  workerAssign: (id, data) => post(`/workers/${id}/assign`, data),
-  workerStop:   (id) => post(`/workers/${id}/stop`, {}),
-  workerPause:  (id) => post(`/workers/${id}/pause`, {}),
-  workerResume: (id) => post(`/workers/${id}/resume`, {}),
   workerWatchLogs: (id, ttl = 30) => post(`/workers/${id}/logs/watch?ttl=${ttl}`, {}),
   workerRecentLogs: (id, limit = 300) => get(`/workers/${encodeURIComponent(id)}/logs/recent?limit=${limit}`),
   bhygSettings: () => get('/admin/bhyg/settings'),
@@ -230,20 +216,15 @@ export const api = {
   pushSettingsTest: (data) => post('/admin/push/test', data),
   accounts:    () => get('/accounts'),
   accountCookie: (id) => get(`/accounts/${encodeURIComponent(id)}/cookie`),
-  accountBrowserLaunch: async (id) => {
-    const payload = await post(`/accounts/${encodeURIComponent(id)}/browser-launch`, {})
-    return { ...payload, helper_uri: browserHelperUri(payload.ticket) }
-  },
-  browserHelperDownloadUrl: () => `${absoluteApiBase()}/browser-helper/download/windows`,
+  browserExtensionDownloadUrl: () => `${absoluteApiBase()}/browser-extension/download`,
+  accountExtensionLaunch: (id, handshake) => request(
+    `/accounts/${encodeURIComponent(id)}/browser-extension-launch`,
+    { method: 'POST', body: JSON.stringify(handshake), signal: AbortSignal.timeout(20000) },
+  ),
   accountDelete: (id) => del(`/accounts/${id}`),
   accountSave:  (data) => post('/accounts/save', data),
   status:      () => get('/status'),
   metrics:     () => get('/metrics'),
-  historyResults:  (limit = 50) => get(`/history/results?limit=${limit}`),
-  historyAuditAttempts: (limit = 2000) => get(`/history/audit-attempts?limit=${limit}`),
-  historyAuditApplications: (limit = 2000) => get(`/history/audit-applications?limit=${limit}`),
-  historyWorkers:  (workerId, limit = 50) => get(`/history/workers?worker_id=${workerId || ''}&limit=${limit}`),
-  historyOperations: (limit = 50) => get(`/history/operations?limit=${limit}`),
   events:      (n = 100) => get(`/events?n=${n}`),
 
   // 闲鱼收益与扫码登录。登录态仅保存在服务端，前端不会读取 Cookie。
@@ -262,9 +243,6 @@ export const api = {
     `/xianyu/orders/${encodeURIComponent(orderId)}/actual-revenue`,
     data,
   ),
-  xianyuActualRevenueEvidence: reportId => get(
-    `/xianyu/orders/actual-revenue/${encodeURIComponent(reportId)}/evidence`,
-  ),
   xianyuActualRevenueEvidenceBlob: reportId => getBlob(
     `/xianyu/orders/actual-revenue/${encodeURIComponent(reportId)}/evidence/content`,
   ),
@@ -275,9 +253,12 @@ export const api = {
   // Bilibili 平台辅助（通过 src/platform/bilibili.py 扩展注册）
   bilibiliQrGen:      () => post('/bilibili/qr/gen', {}),
   bilibiliQrPoll:     (key) => post('/bilibili/qr/poll', { qrcode_key: key }),
+  bilibiliFollowTargets: () => get('/bilibili/follow/targets'),
+  bilibiliFollowTargetDelete: uid => del(`/bilibili/follow/targets/${encodeURIComponent(uid)}`),
+  bilibiliFollowQrGen: () => post('/bilibili/follow/qr/gen', {}),
+  bilibiliFollowQrPoll: key => post('/bilibili/follow/qr/poll', { qrcode_key: key }),
+  bilibiliFollowExecute: (accountId, targetUid) => post('/bilibili/follow/execute', { account_id: accountId, target_uid: targetUid }),
   bilibiliEventInfo:  (id, accountId = '', saleDate = '') => post('/bilibili/event/info', { project_id: Number(id), account_id: accountId, sale_date: saleDate }),
-  bilibiliEventStock: (id) => post('/bilibili/event/stock', { project_id: Number(id) }),
-  bilibiliCheckLogin: (uid) => post('/bilibili/check/login', { uid }),
   bilibiliCheckLoginWithCookie: async (sessData) => {
     const res = await safeFetch(`${API_BASE}/bilibili/check/login/cookie`, {
       method: 'POST',
@@ -292,12 +273,6 @@ export const api = {
   accountRefreshAll: (accountIds) => post('/bilibili/account/refresh-all', { account_ids: accountIds }),
   bilibiliOrderList: (accountId, pageSize = 20) => post('/bilibili/order/list', { account_id: accountId, page_size: pageSize }),
   bilibiliOrderStatuses: (orders, force = false) => post('/bilibili/order/statuses', { orders, force }),
-  bilibiliOrderPayparam: (accountId, orderId) => post('/bilibili/order/payparam', { account_id: accountId, order_id: orderId }),
-  bilibiliLotteryReceive: (data) => post('/bilibili/lottery/receive', data),
-  bilibiliBwsInfo: (data) => post('/bilibili/bws/reserve/info', data),
-  bilibiliBwsReserve: (data) => post('/bilibili/bws/reserve/do', data),
-  bilibiliBwsBind: (data) => post('/bilibili/bws/ticket/bind', data),
-  bilibiliPushTest: (data) => post('/bilibili/push/test', data),
 
   publicEventInfo: (id, saleDate = '', token = '', lookup = {}) => post('/public/bilibili/event/info', {
     project_id: Number(id),
@@ -324,9 +299,6 @@ export const api = {
   adminRejectPublicTask: (taskId, reason = '') => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/reject`, { reason }),
   adminReleasePublicTaskCloud: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/release-cloud`, {}),
   adminReleaseAllPublicTaskClouds: (taskIds = []) => post('/admin/public-tasks/release-all-clouds', { task_ids: taskIds }),
-  adminStopPublicTask: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/stop`, {}),
-  adminPausePublicTask: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/pause`, {}),
-  adminResumePublicTask: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/resume`, {}),
   adminStopPublicTaskInstance: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/stop-instance`, {}),
   adminStartPublicTaskInstance: (taskId) => post(`/admin/public-tasks/${encodeURIComponent(taskId)}/start-instance`, {}),
   adminDeletePublicTask: (taskId) => del(`/admin/public-tasks/${encodeURIComponent(taskId)}`),

@@ -14,6 +14,6 @@ test('管理端背景使用固定且不重复的单层画布', () => {
 
 test('应用与管理内容在短页面中仍覆盖完整视口', () => {
   assert.match(app, /#app, \.app \{ min-height: 100dvh; \}/)
-  assert.match(app, /\.admin-content \{[^}]*min-height: calc\(100dvh - 58px\);[^}]*\}/)
+  assert.match(app, /\.admin-content \{[^}]*min-height: calc\(100dvh - 64px\);[^}]*\}/)
   assert.match(app, /\.standalone-content \{ min-height: 100dvh; \}/)
 })

@@ -1,3 +1,5 @@
+import './styles/typography.css'
+import './styles/buttonFeedback.css'
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import router from './router'

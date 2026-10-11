@@ -12,8 +12,8 @@ const management = readFileSync(resolve(dashboardRoot, 'src/components/AdminMana
 const api = readFileSync(resolve(dashboardRoot, 'src/api.js'), 'utf8')
 
 test('收益中心固定放在审计记录与管理系统之间', () => {
-  assert.ok(app.indexOf("label: '审计记录'") < app.indexOf("label: '收益中心'"))
-  assert.ok(app.indexOf("label: '收益中心'") < app.indexOf("label: '管理系统'"))
+  assert.ok(app.indexOf("label: '活动复盘'") < app.indexOf("label: '收益看板'"))
+  assert.ok(app.indexOf("label: '收益看板'") < app.indexOf("label: '管理中心'"))
   assert.match(router, /path: '\/revenue', name: 'revenue', component: RevenueCenter/)
 })
 
@@ -47,7 +47,7 @@ test('活动主卡删除重复说明并放大辅助信息且保持原有占位',
   assert.match(campaignStyles, /\.campaign-meta \{[^}]*font-size:12px;/)
   assert.match(campaignStyles, /\.campaign-total small, \.campaign-total span \{[^}]*font-size:12px;/)
   assert.match(campaignStyles, /\.campaign-foot \{[^}]*min-height:48px;[^}]*font-size:12px;/)
-  assert.doesNotMatch(revenue, /font-size:(?:8|9|10|11)px;/)
+  assert.doesNotMatch(campaignStyles, /font-size:(?:8|9|10|11)px;/)
   assert.doesNotMatch(revenue, />金额标签始终显示</)
 })
 
@@ -71,7 +71,7 @@ test('正式收益中心按活动到管理员再到条状订单下钻', () => {
 })
 
 test('收益活动账本按活动展开开抢批次并使用手风琴选择', () => {
-  assert.match(revenue, /campaign\.revenue_batches\.length > 1/)
+  assert.match(revenue, /campaign\.revenue_batches\.length > 0/)
   assert.match(revenue, /class="ledger-expand"/)
   assert.match(revenue, /class="ledger-batches"/)
   assert.match(revenue, /selectedSaleWindow === String\(batch\.deadline\)/)
@@ -79,36 +79,38 @@ test('收益活动账本按活动展开开抢批次并使用手风琴选择', ()
   assert.match(revenue, /expandedCampaignKey\.value = campaign\.key/)
   assert.match(revenue, /const currentRows = computed\(\(\) => currentCampaignView\.value\?\.revenue_rows \|\| \[\]\)/)
   assert.match(revenue, /overflow-wrap:anywhere/)
-  assert.doesNotMatch(revenue, /\.ledger-copy strong \{[^}]*text-overflow:ellipsis/)
+  assert.match(revenue, /<strong :title="campaign\.title">\{\{ campaign\.title \}\}<\/strong>/)
 })
 
-test('收益活动账本保持原窄栏尺寸且完整名称使用紧凑换行', () => {
-  assert.match(revenue, /\.revenue-workspace \{[^}]*grid-template-columns:238px minmax\(0,1fr\)/)
-  assert.match(revenue, /\.ledger-campaign \{[^}]*min-height:72px;[^}]*padding:7px 8px;/)
-  assert.match(revenue, /\.ledger-copy strong \{[^}]*font-size:12px;[^}]*line-height:1\.3;[^}]*overflow-wrap:anywhere;/)
-  assert.match(revenue, /\.ledger-value \{[^}]*margin-top:4px;/)
+test('收益活动账本沿用账号活动分类的尺寸与单行名称，并保留收益信息', () => {
+  assert.match(revenue, /\.revenue-workspace \{[^}]*grid-template-columns:280px minmax\(0,1fr\)/)
+  assert.match(revenue, /\.ledger-campaign \{[^}]*min-height:58px;[^}]*padding:8px 9px;/)
+  assert.match(revenue, /\.ledger-copy strong,\.ledger-copy small \{[^}]*text-overflow:ellipsis;[^}]*white-space:nowrap;/)
+  assert.match(revenue, /campaignRevenue\(campaign\)\.revenue_cents/)
+  assert.match(revenue, /campaignRevenue\(campaign\)\.successful_orders/)
 })
 
-test('订单明细使用可读字号、独立收益操作区并在窄屏切换卡片', () => {
+test('订单明细保留横向列与收益操作并仅在手机使用窄屏排版', () => {
   const orderStyles = revenue.slice(
     revenue.indexOf('.orders-section'),
     revenue.indexOf('.revenue-empty'),
   )
 
-  assert.match(orderStyles, /\.order-strip \{ min-height:88px;/)
+  assert.match(orderStyles, /\.order-strip \{ min-height:64px;/)
   assert.match(orderStyles, /font-size:13px; line-height:1\.45;/)
   assert.doesNotMatch(orderStyles, /font-size:[1-9]px;/)
-  assert.match(orderStyles, /\.strip-income \{ display:grid; grid-template-columns:minmax\(0,1fr\) max-content;/)
-  assert.match(orderStyles, /\.income-report-button \{ min-width:82px; min-height:40px;/)
-  assert.match(revenue, /@media \(max-width:900px\)[\s\S]*?\.order-strip \{ min-height:0;[\s\S]*?grid-template-columns:minmax\(0,1fr\) auto;/)
+  assert.match(orderStyles, /\.strip-income \{ display:grid; grid-template-columns:minmax\(0,1fr\) var\(--order-action-width\);/)
+  assert.match(orderStyles, /\.income-report-button \{ width:var\(--order-action-width\); min-height:34px;/)
+  assert.match(revenue, /@media \(max-width:720px\)[\s\S]*?\.order-strip \{ min-height:0;[\s\S]*?grid-template-columns:repeat\(2,minmax\(0,1fr\)\);/)
+  assert.doesNotMatch(revenue, /@container revenue-orders/)
 })
 
 test('订单搜索提示词独立完整显示且不受浏览器清除控件裁切', () => {
   assert.match(revenue, /aria-label="搜索订单号或商品"/)
   assert.match(revenue, /v-if="!query" class="order-search-hint"[^>]*>搜索订单号或商品</)
   assert.match(revenue, /\.order-search \{[^}]*width:300px;[^}]*min-width:300px;/)
-  assert.match(revenue, /\.order-search-hint \{[^}]*right:38px;[^}]*white-space:nowrap;[^}]*pointer-events:none;/)
-  assert.match(revenue, /@media \(max-width:900px\)[\s\S]*?\.order-search \{ width:100%; min-width:0; \}/)
+  assert.match(revenue, /\.order-search-hint \{[^}]*right:8px;[^}]*white-space:nowrap;[^}]*pointer-events:none;/)
+  assert.match(revenue, /@media \(max-width:720px\)[\s\S]*?\.order-search \{ width:100%; min-width:0; \}/)
 })
 
 test('跨代理收益对比对超级管理员和一级代理的团队视野显示', () => {
@@ -143,7 +145,7 @@ test('闲鱼账号目录以紧凑连续行展示真实连接概览', () => {
     management.indexOf('<Transition name="management-drawer">'),
   )
   const directoryStyles = management.slice(
-    management.indexOf('.xianyu-head { min-height: 72px'),
+    management.indexOf('.xianyu-directory-summary {'),
     management.indexOf('.ticket-catalog-card > .catalog-workflow'),
   )
 
@@ -172,7 +174,6 @@ test('一级和二级代理可以管理本人闲鱼登录但其他代理仍为�
   assert.match(management, /function canManageOwnXianyu\(user\)/)
   assert.match(management, /v-if="canManageOwnXianyu\(item\.user\)" class="xianyu-actions"/)
   assert.match(management, /if \(!canManageOwnXianyu\(auth\.state\.user\) \|\| xianyuLoading\.value\) return/)
-  assert.match(management, /canManageOwnXianyu\(auth\.state\.user\) \? '管理登录' : '查看账号'/)
 })
 
 test('收益中心跨路由复用缓存并先读取缓存金额', () => {
@@ -194,7 +195,6 @@ test('订单明细支持附图片凭证上报实际金额并更新统计口径',
   assert.match(revenue, /store\.revenuePrices = store\.revenuePrices\.map/)
   assert.match(revenue, /row\.price\?\.amount_source === 'manual'/)
   assert.match(api, /xianyuActualRevenueReport:/)
-  assert.match(api, /xianyuActualRevenueEvidence:/)
   assert.match(api, /xianyuActualRevenueEvidenceBlob:/)
 })
 

@@ -8,9 +8,9 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const workerConsole = readFileSync(resolve(root, 'src/components/WorkerConsole.vue'), 'utf8')
 const app = readFileSync(resolve(root, 'src/App.vue'), 'utf8')
 
-test('控制台统一为抢票申请工作台并使用真实任务数据', () => {
+test('控制台统一为任务调度并使用真实任务数据', () => {
   assert.match(workerConsole, /const currentSection = computed\(\(\) => 'instances'\)/)
-  assert.match(workerConsole, /const sectionTitle = computed\(\(\) => '抢票申请工作台'\)/)
+  assert.match(workerConsole, /const sectionTitle = computed\(\(\) => '任务调度'\)/)
   assert.match(workerConsole, /class="console-dashboard-top"/)
   assert.match(workerConsole, /const campaignGroups = computed/)
   assert.match(workerConsole, /instanceCampaignDisplayNames\(ownerScopedInstances\.value\)/)

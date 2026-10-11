@@ -1,32 +1,16 @@
 <template>
   <section class="revenue-page">
-    <header class="page-title section-page-title revenue-title">
-      <div>
-        <p class="eyebrow">Revenue / Activity accounting</p>
-        <div class="title-line">
-          <h1>活动收益中心</h1>
-          <BusinessSwitch />
-          <span class="freshness" :class="{ pending: loading }">
-            <i></i>{{ loading ? '正在核对收益' : freshnessText }}
-          </span>
-        </div>
-      </div>
-      <div class="title-actions">
-        <button class="btn" type="button" :disabled="loading" @click="refreshRevenue(true)">
-          <svg :class="{ spinning: loading }" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 6v5h-5M4 18v-5h5M18.5 9A7 7 0 0 0 6 6.5L4 11m16 2-2 4.5A7 7 0 0 1 5.5 15"/></svg>
-          {{ loading ? '刷新中…' : '刷新收益' }}
-        </button>
-        <span
-          class="account-status"
-          :class="{ connected: session.connected, reading: !revenueLoaded }"
-          role="status"
-          :title="accountConnectionTitle"
-          :aria-label="`闲鱼账号状态：${accountConnectionText}`"
-        >
-          <i class="account-status-dot"></i>{{ accountConnectionText }}
-        </span>
-      </div>
-    </header>
+    <PageHeader title="收益看板" :sync-state="pageSyncState" :ready="revenueLoaded" :refreshing="loading" @refresh="refreshRevenue(true)">
+      <span
+        class="account-status"
+        :class="{ connected: session.connected, reading: !revenueLoaded }"
+        role="status"
+        :title="accountConnectionTitle"
+        :aria-label="`闲鱼账号状态：${accountConnectionText}`"
+      >
+        <i class="account-status-dot"></i>{{ accountConnectionText }}
+      </span>
+    </PageHeader>
 
     <p v-if="message" class="revenue-message" :class="{ error: messageType === 'error' }" role="status">
       {{ message }}
@@ -35,12 +19,12 @@
     <div v-if="campaigns.length" class="revenue-workspace">
       <aside class="activity-ledger card" aria-label="活动收益账本">
         <div class="activity-ledger-head">
-          <h2>活动收益账本</h2>
+          <div><p class="eyebrow">Campaigns</p><h2>活动分类</h2></div>
           <span>{{ campaigns.length }}</span>
         </div>
         <div class="activity-ledger-list">
-          <div v-for="campaign in campaigns" :key="campaign.key" class="ledger-tree">
-            <div class="ledger-tree-row" :class="{ childActive: campaign.key === currentCampaign?.key && selectedSaleWindow !== 'all', expandable: campaign.revenue_batches.length > 1 }">
+          <div v-for="(campaign, index) in campaigns" :key="campaign.key" class="ledger-tree">
+            <div class="ledger-tree-row" :class="{ childActive: campaign.key === currentCampaign?.key && selectedSaleWindow !== 'all', expandable: campaign.revenue_batches.length > 0 }">
               <button
                 class="ledger-campaign"
                 type="button"
@@ -48,17 +32,18 @@
                 :aria-pressed="campaign.key === currentCampaign?.key && selectedSaleWindow === 'all'"
                 @click="selectCampaign(campaign)"
               >
+                <span class="campaign-directory-icon" :class="['violet', 'blue', 'teal', 'cyan'][index % 4]"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V9a2 2 0 0 0 0 4v3.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5V13a2 2 0 0 0 0-4Z"/></svg></span>
                 <span class="ledger-copy">
-                  <strong>{{ campaign.title }}</strong>
+                  <strong :title="campaign.title">{{ campaign.title }}</strong>
                   <small>{{ campaignDateLabel(campaign) }}</small>
                 </span>
                 <span class="ledger-value">
                   <strong>{{ compactMoney(campaignRevenue(campaign).revenue_cents) }}</strong>
-                  <small>{{ campaignRevenue(campaign).successful_orders }} 笔成功订单</small>
+                  <small :title="`${campaignRevenue(campaign).successful_orders} 笔成功订单`">{{ campaignRevenue(campaign).successful_orders }} 单</small>
                 </span>
               </button>
               <button
-                v-if="campaign.revenue_batches.length > 1"
+                v-if="campaign.revenue_batches.length > 0"
                 class="ledger-expand"
                 type="button"
                 :aria-expanded="isCampaignExpanded(campaign.key)"
@@ -77,7 +62,7 @@
                 :aria-pressed="campaign.key === currentCampaign?.key && selectedSaleWindow === String(batch.deadline)"
                 @click="selectCampaignBatch(campaign, batch)"
               >
-                <span class="batch-dot"></span>
+                <span class="batch-dot" aria-hidden="true"></span>
                 <span class="ledger-batch-copy"><strong>{{ formatTime(batch.deadline) }}</strong><small>开抢批次</small></span>
                 <span class="ledger-batch-value"><strong>{{ compactMoney(campaignRevenue(batch).revenue_cents) }}</strong><small>{{ campaignRevenue(batch).successful_orders }} 笔</small></span>
               </button>
@@ -286,7 +271,7 @@
                 </span>
                 <span class="strip-time" data-label="核对时间">{{ formatTime(row.price?.queried_at || row.latest_at) }}</span>
                 <span class="strip-income" data-label="订单收益">
-                  <span class="income-value">
+                  <span class="income-value" :class="{ 'long-amount': hasAmount(row) && formatMoney(row.price.amount_cents).length > 10 }">
                     <strong>{{ hasAmount(row) ? formatMoney(row.price.amount_cents) : '—' }}</strong>
                     <em v-if="row.price?.amount_source === 'manual'">实际</em>
                   </span>
@@ -464,7 +449,7 @@
 </template>
 
 <script setup>
-import BusinessSwitch from './BusinessSwitch.vue'
+import PageHeader from './PageHeader.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, ref, watch } from 'vue'
 import { api } from '../api'
 import { useAdminAuth } from '../auth'
@@ -490,6 +475,7 @@ const props = defineProps({
 
 const auth = useAdminAuth()
 const store = useSchedulerStore()
+const pageSyncState = computed(() => store.pageSyncState(props.cppRevenue ? ['cpp'] : ['revenue']))
 const loading = ref(false)
 const refreshing = ref(false)
 const message = ref('')
@@ -677,7 +663,6 @@ const managerActivityMax = computed(() => Math.max(...managerActivityItems.value
 const averageOrderRevenue = computed(() => currentSummary.value.successful_orders
   ? formatMoney(Math.round(currentSummary.value.revenue_cents / currentSummary.value.successful_orders))
   : '—')
-const freshnessText = computed(() => session.value.verified_at ? `数据更新于 ${formatClock(session.value.verified_at)}` : '等待首次核对')
 const accountConnectionText = computed(() => {
   if (!revenueLoaded.value) return '读取中'
   if (session.value.connected) return `${session.value.account_name || '账号'} 已连接`
@@ -725,7 +710,7 @@ function campaignBatches(campaign) {
 function selectCampaign(campaign) {
   selectedCampaignKey.value = campaign.key
   selectedSaleWindow.value = 'all'
-  expandedCampaignKey.value = campaign.revenue_batches.length > 1 ? campaign.key : ''
+  expandedCampaignKey.value = campaign.revenue_batches.length > 0 ? campaign.key : ''
   query.value = ''
   priceState.value = 'all'
 }
@@ -793,10 +778,6 @@ function formatShortDate(timestamp) {
   return dateParts(timestamp, { month: '2-digit', day: '2-digit' })
 }
 
-function formatClock(timestamp) {
-  return dateParts(timestamp, { hour: '2-digit', minute: '2-digit' })
-}
-
 function campaignDateLabel(campaign) {
   if (campaign.saleWindowCount > 1) return `${formatShortDate(campaign.saleWindows[0])} · ${campaign.saleWindowCount} 次开抢`
   return formatTime(campaign.deadline || campaign.latestTs)
@@ -819,10 +800,6 @@ function campaignAccountingLabel(campaign) {
 
 function hasAmount(row) {
   return Number.isFinite(Number(row?.price?.amount_cents))
-}
-
-function priceStateFor(row) {
-  return revenuePriceState(row)
 }
 
 function orderStatusFor(row) {
@@ -1126,15 +1103,18 @@ async function refreshRevenue(force = false, { silent = false, cachedOnly = fals
       await props.refreshOverride()
       return
     }
-    await store.refreshAudit({ force: forceAudit })
-    const allOrderIds = [...new Set(baseRows.value.map(row => row.xianyu_order_id).filter(Boolean))]
-    const sessionResult = await api.xianyuSession()
-    const priceResults = allOrderIds.length ? await queryOrderPrices(allOrderIds, force, cachedOnly) : []
-    store.revenueSession = [...priceResults].reverse().find(result => result.session)?.session || sessionResult
-    store.revenuePrices = priceResults.flatMap(result => Array.isArray(result.orders) ? result.orders : [])
-    store.revenueLoaded = true
-    store.revenueUpdatedAt = Date.now()
-    store.persistBusinessSnapshot()
+    await store.trackPageSync(['revenue'], async () => {
+      await store.refreshAudit({ force: forceAudit })
+      if (store.dataSync.audit?.error) throw new Error(store.dataSync.audit.error)
+      const allOrderIds = [...new Set(baseRows.value.map(row => row.xianyu_order_id).filter(Boolean))]
+      const sessionResult = await api.xianyuSession()
+      const priceResults = allOrderIds.length ? await queryOrderPrices(allOrderIds, force, cachedOnly) : []
+      store.revenueSession = [...priceResults].reverse().find(result => result.session)?.session || sessionResult
+      store.revenuePrices = priceResults.flatMap(result => Array.isArray(result.orders) ? result.orders : [])
+      store.revenueLoaded = true
+      store.revenueUpdatedAt = Date.now()
+      store.persistBusinessSnapshot()
+    })
   } catch (error) {
     message.value = store.revenueLoaded
       ? `后台刷新失败，正在继续显示上次核对的数据：${error.message || String(error)}`
@@ -1180,17 +1160,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .revenue-page { min-width:0; font-size:14px; }
-.revenue-title { align-items:flex-end; margin-bottom:12px; }
-.revenue-title .eyebrow { margin-bottom:5px; }
-.title-line { display:flex; align-items:center; gap:11px; flex-wrap:wrap; }
-.revenue-title .title-line h1 { margin:0; font-size:30px; line-height:1.2; letter-spacing:-.02em; }
-.freshness { min-height:26px; padding:3px 9px; display:inline-flex; align-items:center; gap:6px; border:1px solid rgba(15,159,154,.18); border-radius:999px; color:var(--teal); background:rgba(15,159,154,.07); font-size:12px; font-weight:700; }
-.freshness i, .accounting-state i, .order-status i { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
-.freshness.pending { color:#b96d08; background:#fff6e8; }
-.title-actions { display:flex; align-items:center; gap:8px; }
-.title-actions .btn { min-height:40px; padding:8px 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid var(--border); border-radius:10px; color:var(--ink); background:rgba(255,255,255,.9); font-size:13px; text-decoration:none; }
-.title-actions svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
-.title-actions svg.spinning { animation:revenue-spin .8s linear infinite; }
+.accounting-state i, .order-status i { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
 @keyframes revenue-spin { to { transform:rotate(360deg); } }
 .account-status { min-width:0; min-height:40px; padding:8px 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid rgba(185,109,8,.16); border-radius:10px; color:#a56609; background:rgba(255,247,231,.78); font-size:12px; font-weight:700; white-space:nowrap; }
 .account-status.connected { border-color:rgba(15,159,154,.16); color:var(--teal); background:rgba(234,249,248,.78); }
@@ -1198,39 +1168,49 @@ onBeforeUnmount(() => {
 .account-status-dot { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
 .revenue-message { margin-bottom:12px; padding:8px 11px; border-radius:10px; color:var(--blue); background:var(--soft-blue); font-size:12px; }
 .revenue-message.error { color:var(--danger); background:rgba(169,70,117,.08); }
-.revenue-workspace { display:grid; grid-template-columns:238px minmax(0,1fr); align-items:start; gap:14px; }
+.revenue-workspace { display:grid; grid-template-columns:280px minmax(0,1fr); align-items:start; gap:14px; }
 .revenue-main { min-width:0; display:grid; gap:14px; }
 .revenue-main > .card, .activity-ledger { margin:0; }
-.activity-ledger { position:sticky; top:72px; padding:10px 8px 8px; border-radius:17px; }
-.activity-ledger-head { min-height:36px; padding:0 8px; display:flex; align-items:center; justify-content:space-between; }
-.activity-ledger-head h2 { color:#526078; font-size:12px; }
-.activity-ledger-head span, .admin-count { min-width:24px; min-height:24px; padding:3px 8px; display:grid; place-items:center; border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
-.activity-ledger-list { display:grid; gap:3px; }
-.ledger-tree:nth-child(even) > .ledger-tree-row:not(.childActive) .ledger-campaign:not(.active) { background:#f8fafc; }
-.ledger-tree-row { position:relative; border:1px solid transparent; border-radius:11px; }
-.ledger-tree-row.childActive { border-color:#d6e1ff; background:#f4f7ff; }
-.ledger-campaign { width:100%; min-height:72px; padding:7px 8px; display:block; border:1px solid transparent; border-radius:11px; background:transparent; text-align:left; }
-.ledger-tree-row.expandable .ledger-campaign { padding-right:42px; }
-.ledger-campaign:hover, .ledger-expand:hover, .ledger-batches button:hover { background:#f2f6fc; }
-.ledger-campaign.active { border-color:#c9d7ff; background:#edf3ff; }
-.ledger-expand { position:absolute; top:4px; right:2px; width:40px; height:44px; display:grid; place-items:center; border:0; border-radius:10px; color:#6b7890; background:transparent; }
-.ledger-expand svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform .18s ease; }
+.activity-ledger { position:sticky; top:74px; padding:0; overflow:hidden; }
+.activity-ledger-head { min-height:78px; padding:14px 16px; display:flex; align-items:center; justify-content:space-between; gap:10px; border-bottom:1px solid var(--border); }
+.activity-ledger-head h2 { margin:0; color:var(--ink); font-size:19px; }
+.activity-ledger-head > span { display:grid; place-items:center; min-width:28px; height:28px; border-radius:9px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
+.admin-count { min-width:24px; min-height:24px; padding:3px 8px; display:grid; place-items:center; border-radius:999px; color:var(--blue); background:var(--soft-blue); font-size:12px; font-weight:800; }
+.activity-ledger-list { display:grid; gap:4px; padding:10px; }
+.ledger-tree { min-width:0; }
+.ledger-tree-row { display:grid; grid-template-columns:minmax(0,1fr); align-items:stretch; gap:2px; border-radius:12px; }
+.ledger-tree-row.expandable { grid-template-columns:minmax(0,1fr) 34px; }
+.ledger-tree-row.childActive .ledger-campaign { color:var(--blue); background:rgba(238,245,255,.62); }
+.ledger-campaign { width:100%; min-height:58px; padding:8px 9px; display:grid; grid-template-columns:36px minmax(0,1fr) auto; align-items:center; gap:9px; border:1px solid transparent; border-radius:12px; color:var(--ink); background:transparent; text-align:left; transition:background-color .18s ease,border-color .18s ease,box-shadow .18s ease; }
+.ledger-campaign:hover { border-color:var(--border); background:rgba(255,255,255,.7); }
+.ledger-campaign.active { border-color:rgba(36,87,214,.18); background:linear-gradient(135deg,rgba(238,245,255,.96),rgba(242,240,255,.84)); box-shadow:0 7px 18px rgba(36,87,214,.07); }
+.campaign-directory-icon { display:grid; place-items:center; width:36px; height:36px; border-radius:11px; color:var(--blue); background:var(--soft-blue); }
+.campaign-directory-icon svg { width:17px; height:17px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.campaign-directory-icon.violet { color:var(--violet); background:var(--soft-violet); }
+.campaign-directory-icon.teal { color:var(--teal); background:var(--soft-teal); }
+.campaign-directory-icon.cyan { color:#1687a4; background:rgba(43,187,216,.12); }
+.ledger-expand { width:34px; min-height:44px; padding:0; display:grid; place-items:center; border:0; border-radius:9px; color:var(--subtle); background:transparent; }
+.ledger-expand:hover { color:var(--blue); background:var(--soft-blue); }
+.ledger-expand svg { width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; transition:transform .18s ease; }
 .ledger-expand svg.expanded { transform:rotate(90deg); }
-.ledger-copy, .ledger-value { min-width:0; display:grid; gap:2px; }
-.ledger-copy strong { color:#27364f; font-size:12px; line-height:1.3; overflow-wrap:anywhere; }
-.ledger-copy small, .ledger-value small { color:#68778f; font-size:12px; line-height:1.25; white-space:nowrap; }
-.ledger-value { margin-top:4px; display:flex; align-items:center; justify-content:space-between; gap:6px; }
-.ledger-value strong { color:var(--blue); font-size:12px; white-space:nowrap; }
-.ledger-batches { position:relative; margin:2px 7px 6px 18px; padding-left:14px; display:grid; gap:3px; }
-.ledger-batches::before { content:""; position:absolute; top:0; bottom:0; left:4px; width:1px; background:#d8e2f5; }
-.ledger-batches button { width:100%; min-height:54px; padding:6px 8px; display:grid; grid-template-columns:12px minmax(0,1fr) auto; align-items:center; gap:7px; border:1px solid transparent; border-radius:10px; background:transparent; text-align:left; }
-.ledger-batches button.active { border-color:#d3dfff; background:#edf3ff; }
-.batch-dot { position:relative; z-index:1; width:8px; height:8px; border:2px solid #fff; border-radius:50%; background:#6f8ee9; box-shadow:0 0 0 2px #dfe8ff; }
-.ledger-batch-copy { min-width:0; display:grid; gap:2px; }
-.ledger-batch-copy strong { color:#4f5f79; font-size:12px; line-height:1.35; white-space:nowrap; }
-.ledger-batch-copy small, .ledger-batch-value small { color:#8591a5; font-size:12px; line-height:1.25; }
-.ledger-batch-value { display:grid; justify-items:end; gap:2px; }
-.ledger-batch-value strong { color:#315bd8; font-size:12px; white-space:nowrap; }
+.ledger-copy { min-width:0; display:grid; gap:2px; }
+.ledger-copy strong,.ledger-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ledger-copy strong { color:var(--ink); font-size:13px; }
+.ledger-copy small { color:var(--subtle); font-size:11px; }
+.ledger-value { min-width:0; display:grid; justify-items:end; gap:1px; font-variant-numeric:tabular-nums; }
+.ledger-value strong { color:var(--blue); font-size:11px; white-space:nowrap; }
+.ledger-value small { color:var(--muted); font-size:10px; white-space:nowrap; }
+.ledger-batches { display:grid; gap:2px; margin:2px 8px 5px 27px; padding-left:13px; border-left:1px solid rgba(36,87,214,.18); }
+.ledger-batches button { width:100%; min-height:44px; padding:5px 8px; display:grid; grid-template-columns:8px minmax(0,1fr) auto; align-items:center; gap:8px; border:0; border-radius:9px; color:var(--muted); background:transparent; text-align:left; }
+.ledger-batches button:hover { color:var(--ink); background:rgba(238,245,255,.58); }
+.ledger-batches button.active { color:var(--blue); background:var(--soft-blue); }
+.batch-dot { width:6px; height:6px; border-radius:50%; background:var(--blue); box-shadow:0 0 0 3px rgba(36,87,214,.09); }
+.ledger-batch-copy { min-width:0; display:grid; gap:1px; }
+.ledger-batch-copy strong,.ledger-batch-copy small { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.ledger-batch-copy strong { font-size:11px; }
+.ledger-batch-copy small,.ledger-batch-value small { color:var(--subtle); font-size:9px; }
+.ledger-batch-value { display:grid; justify-items:end; gap:1px; font-variant-numeric:tabular-nums; }
+.ledger-batch-value strong { color:var(--subtle); font-size:10px; white-space:nowrap; }
 .ledger-tree button:focus-visible { outline:3px solid rgba(49,91,216,.24); outline-offset:1px; }
 .current-campaign { position:relative; min-height:238px; padding:28px 30px 58px; display:flex; align-items:center; justify-content:space-between; gap:26px; overflow:hidden; border-color:rgba(211,222,238,.88); background:linear-gradient(125deg,rgba(255,255,255,.98),rgba(237,244,255,.94)); }
 .current-campaign::after { content:""; position:absolute; top:-150px; right:12%; width:360px; height:360px; border:1px solid rgba(49,91,216,.08); border-radius:50%; box-shadow:0 0 0 40px rgba(49,91,216,.025),0 0 0 80px rgba(49,91,216,.016); pointer-events:none; }
@@ -1309,8 +1289,8 @@ onBeforeUnmount(() => {
 .manager-revenue strong { color:#234cbc; font-size:15px; }
 .manager-progress { position:absolute; left:0; right:0; bottom:0; height:3px; background:#edf1f6; }
 .manager-progress em { height:100%; display:block; }
-.orders-section { padding:22px 24px 24px; }
-.orders-head { margin-bottom:16px; display:flex; align-items:center; justify-content:space-between; gap:22px; }
+.orders-section { --order-action-width:76px; --order-source-width:32px; padding:16px; container:revenue-detail / inline-size; }
+.orders-head { margin-bottom:14px; display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; }
 .orders-owner { min-width:0; display:flex; align-items:center; gap:12px; }
 .avatar.small { width:42px; height:42px; border-radius:11px; }
 .orders-head h3 { margin-bottom:3px; color:#1f2b42; font-size:18px; line-height:1.35; }
@@ -1318,33 +1298,38 @@ onBeforeUnmount(() => {
 .order-tools { flex:none; display:flex; gap:10px; }
 .order-search { position:relative; width:300px; min-width:300px; }
 .order-search svg { position:absolute; z-index:2; left:12px; top:12px; width:18px; height:18px; fill:none; stroke:var(--subtle); stroke-width:1.8; pointer-events:none; }
-.order-search input { width:100%; min-width:0; height:42px; padding:0 38px 0 40px; border:1px solid var(--border); border-radius:11px; outline:0; font-size:13px; }
-.order-search-hint { position:absolute; z-index:1; top:50%; left:40px; right:38px; overflow:visible; color:var(--subtle); font-size:13px; line-height:1; white-space:nowrap; pointer-events:none; transform:translateY(-50%); }
+.order-search input { width:100%; min-width:0; height:42px; padding:0 8px 0 40px; border:1px solid var(--border); border-radius:11px; outline:0; font-size:12px; font-weight: 400; }
+.order-search-hint { position:absolute; z-index:1; top:50%; left:40px; right:8px; overflow:visible; color:var(--subtle); font-size:13px; line-height:1; white-space:nowrap; pointer-events:none; transform:translateY(-50%); }
 .order-tools .ui-select { min-width:148px; min-height:42px; border-color:var(--border); border-radius:11px; background:#fff; font-size:12px; }
 .order-list { overflow:hidden; border:1px solid var(--border); border-radius:14px; background:#fff; }
-.order-list-head, .order-strip { display:grid; grid-template-columns:46px minmax(240px,1.6fr) minmax(178px,1.05fr) minmax(168px,1fr) 112px minmax(190px,.95fr) 112px; align-items:center; gap:16px; }
-.order-list-head { min-height:44px; padding:0 16px; color:#68768d; background:#f3f6fa; font-size:12px; font-weight:780; }
-.order-strip { min-height:88px; padding:12px 16px; border-top:1px solid var(--line-soft); color:#536078; font-size:13px; line-height:1.45; }
+.order-list-head, .order-strip { display:grid; grid-template-columns:28px minmax(0,1.28fr) minmax(0,1.05fr) minmax(0,.88fr) 84px 200px 84px; align-items:center; gap:12px; }
+.order-list-head { min-height:38px; padding:0 12px; color:#68768d; background:#f3f6fa; font-size:12px; font-weight:var(--font-medium); }
+.order-list-head > span:nth-child(6) { text-align:left; }
+.order-strip { min-height:64px; padding:10px 12px; border-top:1px solid var(--line-soft); color:#536078; font-size:13px; line-height:1.45; }
 .order-strip:hover { background:#f9fbfe; }
 .order-strip > span, .order-strip > strong { min-width:0; }
-.order-seq { color:#8e9aae; font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; font-size:12px; font-weight:750; font-variant-numeric:tabular-nums; }
-.strip-product { display:grid; gap:5px; }
-.strip-product strong { display:-webkit-box; overflow:hidden; color:#253249; font-size:14px; line-height:1.4; text-overflow:ellipsis; -webkit-box-orient:vertical; -webkit-line-clamp:2; }
+.order-seq { color:#8e9aae; font-family: var(--font-ui); font-size:12px; font-weight:750; font-variant-numeric:tabular-nums; }
+.strip-product { display:grid; gap:3px; }
+.strip-product strong { color:#253249; font-size:13px; line-height:1.45; font-weight:var(--font-semibold); overflow-wrap:anywhere; }
 .strip-product small { color:#6f7c91; font-size:12px; }
-.strip-id { display:flex; align-items:center; gap:8px; }
-.order-strip code { display:block; overflow:hidden; color:#3f4d66; font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif; font-size:12px; line-height:1.55; font-weight:520; font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; letter-spacing:.01em; text-overflow:ellipsis; white-space:nowrap; }
+.strip-id { display:flex; align-items:center; gap:4px; }
+.strip-id code { flex:0 1 auto; }
+.order-strip code { display:block; min-width:0; color:#3f4d66; font-family: var(--font-ui); font-size:13px; line-height:1.5; font-weight:var(--font-medium); font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; overflow-wrap:anywhere; }
 .strip-ticket code { color:var(--blue); }
 .strip-id em { color:var(--danger); font-style:normal; }
-.strip-id button { flex:none; min-width:44px; min-height:32px; padding:5px 8px; border:0; border-radius:7px; color:#52637d; background:#eef2f7; font-size:12px; }
+.strip-id button { flex:none; min-width:32px; min-height:26px; padding:3px 4px; border:0; border-radius:6px; color:#52637d; background:#eef2f7; font-size:12px; font-weight:var(--font-medium); line-height:1.35; }
 .strip-id button.copied { color:#087d73; background:#e5f7f3; }
 .strip-time { color:#68768e; font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-.strip-income { display:grid; grid-template-columns:minmax(0,1fr) max-content; align-items:center; gap:9px; color:#234cbc; font-variant-numeric:tabular-nums; }
-.income-value { min-width:0; display:flex; align-items:center; gap:6px; white-space:nowrap; }
-.income-value strong { font-size:16px; white-space:nowrap; }
-.income-value em { flex:none; padding:3px 7px; border-radius:6px; color:#7b4c00; background:#fff1ce; font-size:12px; line-height:1.3; font-style:normal; font-weight:800; white-space:nowrap; }
-.income-report-button { min-width:82px; min-height:40px; padding:7px 10px; border:1px solid #d5e0f2; border-radius:9px; color:#315bd8; background:#f6f9ff; font-size:12px; font-weight:750; white-space:nowrap; }
+.strip-income { display:grid; grid-template-columns:minmax(0,1fr) var(--order-action-width); align-items:center; gap:8px; color:#234cbc; font-variant-numeric:tabular-nums; }
+/* 金额与列标题左对齐，来源标签保持固定位置，缺少标签时仍保留位置。 */
+.income-value { min-width:0; display:grid; grid-template-columns:minmax(0,1fr) var(--order-source-width); align-items:center; gap:4px; }
+.income-value strong { font-size:15px; font-weight:var(--font-semibold); text-align:left; overflow-wrap:anywhere; }
+.income-value.long-amount strong { grid-column:1/-1; }
+.income-value.long-amount em { grid-column:2; }
+.income-value em { flex:none; padding:3px 4px; border-radius:6px; color:#7b4c00; background:#fff1ce; font-size:12px; line-height:1.3; font-style:normal; font-weight:var(--font-semibold); white-space:nowrap; transform:translateX(-4px); }
+.income-report-button { width:var(--order-action-width); min-height:34px; padding:6px; border:1px solid #d5e0f2; border-radius:8px; color:#315bd8; background:#f6f9ff; font-size:12px; font-weight:var(--font-medium); line-height:1.35; white-space:nowrap; }
 .income-report-button:hover { border-color:#bdcffd; background:#edf3ff; }
-.order-status { display:flex; align-items:center; gap:7px; font-size:12px; font-weight:750; white-space:nowrap; }
+.order-status { display:flex; align-items:center; gap:6px; font-size:13px; font-weight:var(--font-medium); overflow-wrap:anywhere; }
 .order-status.shipped, .order-status.completed { color:var(--teal); }
 .order-status.pending-ship, .order-status.pending-payment, .order-status.refunding, .order-status.query-pending, .order-status.unknown { color:#a56609; }
 .order-status.refunded, .order-status.closed, .order-status.query-error, .order-status.missing { color:var(--danger); }
@@ -1426,11 +1411,9 @@ onBeforeUnmount(() => {
 .evidence-drawer.side-left.evidence-drawer-enter-from,.evidence-drawer.side-left.evidence-drawer-leave-to { transform:translateX(-28px); }
 
 @media (max-width:1200px) {
-  .revenue-workspace { grid-template-columns:238px minmax(0,1fr); }
+  .revenue-workspace { grid-template-columns:280px minmax(0,1fr); }
   .analytics-layout { grid-template-columns:1fr; }
   .manager-focus-panel { min-height:500px; }
-  .order-list-head, .order-strip { grid-template-columns:42px minmax(190px,1.4fr) minmax(160px,1fr) minmax(145px,.9fr) minmax(184px,1fr) 108px; gap:11px; }
-  .order-list-head > :nth-child(5), .order-strip > :nth-child(5) { display:none; }
 }
 @media (max-width:1050px) {
   .revenue-workspace { grid-template-columns:1fr; }
@@ -1438,26 +1421,32 @@ onBeforeUnmount(() => {
   .activity-ledger-list { grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; }
   .manager-mosaic { grid-template-columns:repeat(2,minmax(0,1fr)); }
 }
-@media (max-width:900px) {
+/* 狭窄明细区域收紧固定列与数字字号，仍保留全部横向列。 */
+@container revenue-detail (max-width:960px) {
+  .order-list-head, .order-strip { grid-template-columns:24px minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr) 72px 168px 68px; gap:8px; padding-inline:10px; --order-action-width:72px; }
+  .order-strip code, .order-status { font-size:12px; }
+  .strip-income { gap:6px; }
+  .income-value strong { font-size:14px; }
+  .income-report-button { padding-inline:4px; }
+}
+/* 桌面保留横向表格；仅手机沿用窄屏明细排版。 */
+@media (max-width:720px) {
   .order-list { display:grid; gap:10px; overflow:visible; border:0; background:transparent; }
   .order-list-head { display:none; }
-  .order-strip { min-height:0; padding:14px; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px 16px; border:1px solid var(--border); border-radius:13px; background:#fff; }
+  .order-strip { min-height:0; padding:14px; display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:start; gap:10px 16px; border:1px solid var(--border); border-radius:13px; background:#fff; }
   .order-strip > span, .order-strip > strong { display:grid; gap:3px; }
   .order-strip > span::before, .order-strip > strong::before { content:attr(data-label); color:#6f7c91; font-family:inherit; font-size:12px; font-weight:750; }
-  .order-seq, .strip-time { display:none!important; }
-  .strip-product, .strip-id { grid-column:1/-1; }
-  .strip-product strong { white-space:normal; }
-  .strip-id { display:flex!important; flex-wrap:wrap; }
-  .strip-id::before { width:100%; }
-  .strip-income { display:flex!important; align-items:flex-end; flex-direction:column; }
-  .strip-income::before { align-self:flex-end; }
-  .income-report-button { min-height:44px; }
+  .order-seq { grid-column:1; grid-row:1; }
+  .order-strip > .order-status { grid-column:2; grid-row:1; display:flex; flex-wrap:wrap; justify-content:flex-end; white-space:normal; }
+  .order-status::before { width:100%; text-align:right; }
+  .strip-product { grid-column:1/-1; }
+  .strip-income::before { text-align:right; }
+  .strip-income { grid-template-columns:minmax(0,1fr); }
+  .strip-time { white-space:normal; }
+  .income-report-button { width:100%; min-height:44px; }
+  .strip-id button { min-height:44px; }
 }
 @media (max-width:720px) {
-  .revenue-title { align-items:flex-start; }
-  .title-line { align-items:flex-start; flex-direction:column; gap:5px; }
-  .title-actions { width:100%; display:grid; grid-template-columns:minmax(0,.82fr) minmax(0,1.18fr); }
-  .title-actions .btn { width:100%; }
   .account-status { width:100%; }
   .activity-ledger-list { grid-template-columns:1fr; }
   .current-campaign { min-height:300px; padding:20px 18px 96px; align-items:flex-start; flex-direction:column; gap:10px; }
@@ -1476,18 +1465,8 @@ onBeforeUnmount(() => {
   .orders-head { align-items:stretch; flex-direction:column; }
   .order-tools { display:grid; grid-template-columns:1fr; }
   .order-search { width:100%; min-width:0; }
-  .order-search input { font-size:16px; }
-  .order-list { display:grid; gap:8px; overflow:visible; border:0; background:transparent; }
-  .order-list-head { display:none; }
+  .order-search input { font-size:16px; font-weight: 400; }
   .order-strip { padding:13px; gap:10px 12px; }
-  .order-strip > span, .order-strip > strong { gap:3px; }
-  .order-strip > span::before, .order-strip > strong::before { font-size:12px; }
-  .order-seq, .strip-time { display:none!important; }
-  .strip-product, .strip-id { grid-column:1/-1; }
-  .strip-product strong { white-space:normal; }
-  .strip-id { display:flex!important; flex-wrap:wrap; }
-  .strip-id::before { width:100%; }
-  .strip-income { justify-items:end; }
   .reconciliation-foot { align-items:flex-start; flex-direction:column; }
   .actual-revenue-drawer,.actual-revenue-drawer.side-left { top:auto; right:0; left:0; bottom:0; width:100%; max-height:90dvh; border-radius:20px 20px 0 0; }
   .actual-revenue-head,.actual-revenue-body,.actual-revenue-actions { padding-inline:16px; }
@@ -1507,13 +1486,17 @@ onBeforeUnmount(() => {
 @media (prefers-reduced-motion:reduce) {
   .ledger-expand svg { transition:none; }
 }
+@media (pointer:coarse) {
+  .strip-id button, .income-report-button { min-height:44px; }
+  .strip-id button { min-width:44px; }
+}
 @media (max-width:430px) {
   .manager-mosaic { grid-template-columns:1fr; }
   .focus-metrics { grid-template-columns:1fr; }
   .manager-focus-panel { min-height:590px; }
 }
 @media (prefers-reduced-motion:reduce) {
-  .title-actions svg.spinning { animation:none; }
   *,*::before,*::after { transition-duration:.01ms!important; }
 }
+.order-search input::placeholder { font-size: 12px; }
 </style>

@@ -8,7 +8,7 @@ const dashboardRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const component = readFileSync(
   resolve(dashboardRoot, 'src/components/AccountPanel.vue'),
   'utf8',
-)
+) + readFileSync(resolve(dashboardRoot, 'src/styles/accountDirectory.css'), 'utf8')
 
 test('账号目录使用适合数百账号的紧凑表格和分页', () => {
   const header = component.match(/<div class="account-row table-head">([\s\S]*?)<\/div>/)?.[1] || ''
@@ -90,7 +90,7 @@ test('活动摘要和代理筛选使用紧凑双层布局', () => {
   assert.match(component, /\.activity-summary-copy \.eyebrow \{ font-size: 12px;/)
   assert.match(component, /\.activity-summary-copy h2 \{[^}]*font-size: 20px;/)
   assert.match(component, /\.activity-summary-icon svg \{ width: 20px; height: 20px;/)
-  assert.match(component, /\.account-kpis small \{[^}]*font-size: 10px;/)
+  assert.match(component, /\.account-kpis small \{[^}]*font-size: 11px;/)
   assert.match(component, /\.account-kpis strong \{ font-size: 17px;/)
   assert.match(component, /\.owner-compact-filter \{ min-width: 230px;/)
   assert.doesNotMatch(component, /class="owner-directory"|class="owner-list"/)
@@ -143,19 +143,19 @@ test('单账号操作集中在列表并删除账号详情入口', () => {
 test('资料列均匀分配留白且五个操作图标居中对齐', () => {
   assert.match(component, /grid-template-columns: minmax\(210px,1\.25fr\) repeat\(4,minmax\(0,1fr\)\) 180px;/)
   assert.match(component, /column-gap: 16px; row-gap: 0; min-height: 62px; padding: 7px 13px;/)
-  assert.match(component, /\.account-state \{ justify-self: center;[\s\S]*?min-height: 20px;[\s\S]*?padding: 2px 6px;/)
+  assert.match(component, /\.account-state \{ justify-self: center;[\s\S]*?min-height: 26px;[\s\S]*?padding: 3px 9px;/)
   assert.match(component, /\.account-row\.table-head > span:nth-child\(2\),\.account-row\.table-head > span:last-child \{ text-align: center; \}/)
   assert.match(component, /\.row-actions \{ position: relative; justify-content: center;/)
 })
 
-test('账号行高度不变并统一放大主要与辅助文字', () => {
+test('账号行高度不变并保留紧凑的主要与辅助文字', () => {
   assert.match(component, /\.account-row \{[^}]*min-height: 62px;[^}]*padding: 7px 13px;/)
   assert.match(component, /\.account-row\.table-head \{ min-height: 36px; font-size: 12px; \}/)
-  assert.match(component, /\.account-name b \{[^}]*font-size: 14px;/)
+  assert.match(component, /\.account-name b \{[^}]*font-size: 13px;/)
   assert.match(component, /\.account-contact b,\.owner-cell b \{[^}]*font-size: 12px;/)
-  assert.match(component, /\.buyer-cell b \{[^}]*font-size: 14px;/)
-  assert.match(component, /\.buyer-links button \{[^}]*font-size: 14px;/)
-  assert.match(component, /\.account-name small \{[^}]*font-size: 10px;/)
+  assert.match(component, /\.buyer-cell b \{[^}]*font-size: 13px;/)
+  assert.match(component, /\.buyer-links button,\.buyer-links \.buyer-label \{[^}]*font-size: 13px;/)
+  assert.match(component, /\.account-name small \{[^}]*font-size: 11px;/)
   assert.doesNotMatch(component, /\.buyer-cell small \{/)
 })
 
@@ -221,9 +221,9 @@ test('操作列历史订单与删除账号功能正确接线', () => {
   assert.doesNotMatch(component, /activityMigrationTarget|migrateSelectedAccountActivity|adminAccountActivityUpdate|adminAccountOwnerUpdate/)
 })
 
-test('全部刷新显示逐账号完成进度', () => {
+test('全部刷新通过共用按钮的提示保留逐账号完成进度', () => {
   assert.match(component, /refreshAllProgress/)
-  assert.match(component, /刷新中 \$\{refreshAllProgress\.completed\}\/\$\{refreshAllProgress\.total\}/)
+  assert.match(component, /账号刷新进度 \$\{refreshAllProgress\.completed\}\/\$\{refreshAllProgress\.total\}/)
   assert.match(component, /accountRefreshInFlight/)
   assert.match(component, /runAccountRefresh/)
 })

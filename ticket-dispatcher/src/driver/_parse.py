@@ -12,14 +12,8 @@
 from __future__ import annotations
 import json
 import re
-from typing import Optional
 
 from ..models import AttemptResult, Job
-
-
-def strip_ansi(text: str) -> str:
-    """去除 ANSI 转义序列（颜色、光标控制等）。"""
-    return re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', text)
 
 
 # 成功关键字单一真相源：解析器与各 Driver 的 poll DONE 检测共用，避免漂移。

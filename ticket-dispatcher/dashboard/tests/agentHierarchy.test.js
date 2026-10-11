@@ -69,6 +69,4 @@ test('管理详情采用无头像紧凑排版并移除重复辅助说明', () =>
   assert.doesNotMatch(management, />直接修改授权码</)
   assert.doesNotMatch(management, />直接选择层级与所属团队</)
   assert.doesNotMatch(management, /管理代理层级、授权码、闲鱼登录与公开票务。/)
-  assert.match(management, /\.invitation-card \{[\s\S]*?min-height: 126px/)
-  assert.match(management, /\.xianyu-quick-card \{[\s\S]*?min-height: 126px/)
 })

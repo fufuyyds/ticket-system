@@ -1,13 +1,9 @@
 <template>
   <article class="card order-gap-card">
-    <header class="order-gap-head">
-      <div>
-        <p class="eyebrow">Xianyu order reconciliation</p>
-        <h2>上号详情</h2>
-        <p>查询闲鱼卖家订单，并列出当前控制台活动批次中没有对应申请的订单号。</p>
-      </div>
-      <mark>只读核对</mark>
-    </header>
+    <ManagementSectionHeader eyebrow="Order reconciliation" title="上号详情">
+      <template #actions><mark class="order-gap-summary">只读核对</mark></template>
+    </ManagementSectionHeader>
+    <p class="management-section-note">查询闲鱼卖家订单，并列出当前控制台活动批次中没有对应申请的订单号。</p>
 
     <form class="order-gap-filters" @submit.prevent="runQuery">
       <label class="filter-field campaign-field">
@@ -158,6 +154,7 @@ import { useAdminAuth } from '../auth'
 import { useSchedulerStore } from '../stores/scheduler'
 import { filterXianyuResultBySpecs, specOptionKey } from '../xianyuOrderSpecs.js'
 import UiSelect from './UiSelect.vue'
+import ManagementSectionHeader from './ManagementSectionHeader.vue'
 
 const props = defineProps({
   users: { type: Array, default: () => [] },
@@ -353,7 +350,7 @@ function friendlyError(error) {
 async function refreshBusinessTasks(force = true) {
   const [, payload] = await Promise.all([
     store.refreshPublicTasks({ force }),
-    api.cppBootstrap(),
+    store.refreshCpp({ force }),
   ])
   cppTasks.value = (Array.isArray(payload.tasks) ? payload.tasks : []).map(task => ({
     ...task,
@@ -418,12 +415,8 @@ async function copyOrderId(orderId) {
 </script>
 
 <style scoped>
-.order-gap-card { overflow: hidden; }
-.order-gap-head { min-height: 72px; display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 12px 20px; border-bottom: 1px solid var(--line-soft); background: #fff; }
-.eyebrow { margin: 0 0 2px; color: var(--blue); font-size: 11px; font-weight: 850; letter-spacing: .08em; text-transform: uppercase; }
-.order-gap-head h2 { display: inline; margin: 0; color: var(--ink); font-size: 17px; line-height: 1.35; }
-.order-gap-head p:last-child { display: inline; margin: 0 0 0 9px; color: var(--muted); font-size: 12px; line-height: 1.55; }
-.order-gap-head mark { flex: 0 0 auto; padding: 7px 11px; border-radius: 10px; color: var(--teal); background: rgba(15, 159, 154, .1); font-size: 12px; font-weight: 800; }
+.order-gap-card { min-width: 0; padding: 0; overflow: hidden; border-color: rgba(36,87,214,.1); box-shadow: 0 12px 32px rgba(33,68,135,.06); }
+.order-gap-summary { padding: 7px 11px; border-radius: 10px; color: var(--teal); background: rgba(15,159,154,.1); font-size: 12px; font-weight: var(--font-medium); }
 .order-gap-filters { display: grid; grid-template-columns: minmax(220px, 1.5fr) minmax(150px, .75fr) minmax(140px, .65fr); gap: 13px; padding: 20px 22px; border-bottom: 1px solid var(--line-soft); }
 .filter-field { min-width: 0; display: grid; gap: 7px; }
 .filter-field > span:first-child { color: var(--muted); font-size: 12px; font-weight: 750; }
@@ -477,6 +470,6 @@ async function copyOrderId(orderId) {
 .order-gap-guide p,.empty-result p { max-width: 510px; margin: 4px 0 0; font-size: 12px; line-height: 1.55; }
 @keyframes gap-spin { to { transform: rotate(360deg); } }
 @media (max-width: 960px) { .order-gap-filters { grid-template-columns: 1fr 1fr; } .item-field { grid-column: 1 / -1; } .query-button { width: 100%; } .result-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } .missing-row { grid-template-columns: minmax(180px, 1.2fr) minmax(100px, .7fr) minmax(110px, .75fr); } }
-@media (max-width: 720px) { .order-gap-head { min-height: 0; align-items: flex-start; padding: 13px 14px; } .order-gap-head h2 { display: block; font-size: 17px; } .order-gap-head p:last-child { display: block; margin: 3px 0 0; } .order-gap-head mark { display: none; } .order-gap-filters { grid-template-columns: 1fr; padding: 16px; } .item-field { grid-column: auto; } .filter-field :deep(.ui-select),.item-input,.query-button { min-height: 44px; } .item-input { grid-template-columns: 22px minmax(0, 1fr) 44px; padding-right: 0; } .item-input input { font-size: 16px; } .item-input button { width: 44px; height: 44px; background: transparent; } .order-gap-error,.order-gap-warning { margin-inline: 16px; } .order-gap-results { padding: 16px; } .result-summary { grid-template-columns: 1fr; } .result-summary > div { min-height: 56px; } .missing-row { grid-template-columns: 1fr auto; gap: 10px; } .missing-row > div { grid-column: 1; } .missing-row > button { min-width: 70px; min-height: 44px; grid-column: 2; grid-row: 1 / 3; } .order-gap-guide,.empty-result { min-height: 150px; padding: 24px 16px; } }
+@media (max-width: 720px) { .order-gap-filters { grid-template-columns: 1fr; padding: 16px; } .item-field { grid-column: auto; } .filter-field :deep(.ui-select),.item-input,.query-button { min-height: 44px; } .item-input { grid-template-columns: 22px minmax(0, 1fr) 44px; padding-right: 0; } .item-input input { font-size: 16px; } .item-input button { width: 44px; height: 44px; background: transparent; } .order-gap-error,.order-gap-warning { margin-inline: 16px; } .order-gap-results { padding: 16px; } .result-summary { grid-template-columns: 1fr; } .result-summary > div { min-height: 56px; } .missing-row { grid-template-columns: 1fr auto; gap: 10px; } .missing-row > div { grid-column: 1; } .missing-row > button { min-width: 70px; min-height: 44px; grid-column: 2; grid-row: 1 / 3; } .order-gap-guide,.empty-result { min-height: 150px; padding: 24px 16px; } }
 @media (prefers-reduced-motion: reduce) { .spinning { animation-duration: 1.8s; } }
 </style>

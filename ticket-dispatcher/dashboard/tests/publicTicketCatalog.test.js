@@ -55,7 +55,7 @@ test('管理端用票务管理替换权限说明，并支持添加、重命名�
   const adminApi = source('src/api.js')
 
   assert.doesNotMatch(component, /class="permission-grid"/)
-  assert.match(component, /<h2>添加票务<\/h2>/)
+  assert.match(component, /<ManagementSectionHeader eyebrow="Public tickets" title="公开票务"/)
   assert.match(adminApi, /adminTicketCatalogCreate/)
   assert.match(adminApi, /adminTicketCatalogRename/)
   assert.match(adminApi, /adminTicketCatalogDelete/)

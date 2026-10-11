@@ -12,5 +12,5 @@ test('CPP 已选任务的原生倒计时每秒刷新，而不是跟随五秒业�
     component,
     /cppLogPollTimer = window\.setInterval\(\(\) => \{[\s\S]*?refreshSelectedTaskLogs\(\)[\s\S]*?\}, CPP_LOG_REFRESH_MS\)/,
   )
-  assert.match(component, /if \(document\.hidden \|\| !selectedTaskId\.value\) return/)
+  assert.match(component, /if \(!pageActive \|\| document\.hidden \|\| !selectedTaskId\.value\) return/)
 })

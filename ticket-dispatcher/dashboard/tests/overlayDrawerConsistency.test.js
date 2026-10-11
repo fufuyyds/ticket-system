@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const read = name => readFileSync(resolve(root, `src/components/${name}.vue`), 'utf8')
-const account = read('AccountPanel')
+const account = read('AccountPanel') + readFileSync(resolve(root, 'src/styles/accountDirectory.css'), 'utf8')
 const management = read('AdminManagement')
 const consoleSource = read('WorkerConsole')
 const audit = read('AuditPanel')

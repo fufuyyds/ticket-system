@@ -317,7 +317,8 @@ function onDocumentPointerDown(event) {
 }
 
 function onViewportChange(event) {
-  if (!open.value || menu.value?.contains(event.target)) return
+  if (!open.value) return
+  if (event.target instanceof Node && menu.value?.contains(event.target)) return
   updateMenuPosition()
 }
 
@@ -354,10 +355,10 @@ onBeforeUnmount(() => {
   min-width: 0;
   min-height: 40px;
   display: inline-grid;
-  grid-template-columns: minmax(0, 1fr) 32px;
+  grid-template-columns: minmax(0, 1fr) 20px;
   align-items: center;
   gap: 0;
-  padding: 6px 3px 6px 11px;
+  padding: 6px 3px 6px 8px;
   border: 1px solid var(--border, #d9e2ee);
   border-radius: 10px;
   color: var(--ink, #172033);
@@ -371,13 +372,15 @@ onBeforeUnmount(() => {
 .ui-select-trigger {
   width: 100%;
   font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
   font-weight: inherit;
   text-align: left;
   cursor: pointer;
 }
 .ui-select-trigger:disabled { cursor: not-allowed; }
 .ui-select-trigger:focus-visible { outline: 3px solid rgba(36, 87, 214, .2); outline-offset: 2px; }
-.ui-select-value { min-width: 0; font-size: 11px; line-height: 1.35; overflow-wrap: anywhere; white-space: normal; }
+.ui-select-value { min-width: 0; font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; white-space: normal; }
 .ui-select-value.placeholder { color: var(--subtle, #8a95a8); }
 .ui-select-chevron {
   position: static;
@@ -412,7 +415,7 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 7px;
   margin-bottom: 4px;
-  padding: 0 9px;
+  padding: 0 8px 0 9px;
   border: 1px solid #dce5f0;
   border-radius: 9px;
   background: #f7f9fc;
@@ -420,7 +423,7 @@ onBeforeUnmount(() => {
 .ui-select-search:focus-within { border-color: rgba(36, 87, 214, .45); box-shadow: 0 0 0 3px rgba(36, 87, 214, .09); background: #fff; }
 .ui-select-search svg { flex: 0 0 auto; width: 16px; height: 16px; fill: none; stroke: #7a879d; stroke-width: 1.7; stroke-linecap: round; }
 .ui-select-search input { min-width: 0; width: 100%; height: 38px; flex: 1 1 auto; padding: 0; border: 0; outline: 0; color: inherit; background: transparent; font: inherit; font-size: 12px; }
-.ui-select-search input::placeholder { color: #98a3b5; }
+.ui-select-search input::placeholder { color: #98a3b5; font-size: 12px; }
 .ui-select-options { max-height: min(320px, 48vh); overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; scrollbar-color: #c7d2e1 transparent; }
 .ui-select-option {
   width: 100%;
@@ -435,16 +438,16 @@ onBeforeUnmount(() => {
   color: #344056;
   background: transparent;
   font: inherit;
-  font-size: 11px;
-  font-weight: 620;
-  line-height: 1.35;
+  font-size: 12px;
+  font-weight: var(--font-medium);
+  line-height: 1.4;
   text-align: left;
   cursor: pointer;
 }
 .ui-select-option > span { min-width: 0; line-height: 1.4; overflow-wrap: anywhere; white-space: normal; }
 .ui-select-option > svg { flex: 0 0 auto; width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
 .ui-select-option:hover:not(:disabled),.ui-select-option.active:not(:disabled) { color: var(--blue, #2457d6); background: rgba(238, 245, 255, .94); }
-.ui-select-option.selected { color: var(--blue, #2457d6); background: linear-gradient(135deg, rgba(232, 241, 255, .98), rgba(241, 239, 255, .88)); font-weight: 750; }
+.ui-select-option.selected { color: var(--blue, #2457d6); background: linear-gradient(135deg, rgba(232, 241, 255, .98), rgba(241, 239, 255, .88)); font-weight: var(--font-semibold); }
 .ui-select-option:focus-visible { position: relative; outline: 2px solid rgba(36, 87, 214, .38); outline-offset: -2px; }
 .ui-select-option:disabled { cursor: not-allowed; opacity: .42; }
 .ui-select-empty { margin: 0; padding: 18px 10px; color: #8792a5; font-size: 12px; text-align: center; }
@@ -455,6 +458,7 @@ onBeforeUnmount(() => {
 @media (pointer: coarse) {
   .ui-select { min-height: 44px; }
   .ui-select-search,.ui-select-option { min-height: 44px; }
+  .ui-select-search input { font-size: 16px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .ui-select,.ui-select-chevron,.ui-select-popover-enter-active,.ui-select-popover-leave-active { transition: none; }

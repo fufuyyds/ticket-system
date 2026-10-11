@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "票务账号 · B站浏览器",
+  "version": "1.0.0",
+  "minimum_chrome_version": "120",
+  "description": "从票务账号管理页面打开指定 B站账号，使用独立的 InPrivate 会话。",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAvosGkEdHhAMOXpoXChnpBgRPMP6D6oq9eS10IPvf0ER51RJLpRp90KRt1F2WOYza481jrkfG/DLBvFMaf1kA2hAQWjt2GFeBxfS9uPLv4HVjnxmM9gYw3C0dyV5igOM1xNyvn5xNK46CuXYZvHmq1susLPhN5/dXtMaz7c5RehyF7uXuKryQoick5oBIhzMQTyODji3l6lXd3gsr9PDEtMIsHlarLT7pyRt0O9j2ZIHM+typbe1VeI0IlxeuOhKGu+vhow0UwhGbIq/NWWGn8vOX6ZLnTwGNfyElTMeGiSiIz8kOUh/ABRp8Cw3YY0q7hvDjnyWAjIk3EHELLwUaiQIDAQAB",
+  "permissions": ["cookies", "storage"],
+  "host_permissions": ["https://*.bilibili.com/*"],
+  "incognito": "spanning",
+  "background": { "service_worker": "background.js", "type": "module" },
+  "action": { "default_title": "返回票务账号管理" },
+  "icons": { "16": "icons/16.png", "32": "icons/32.png", "48": "icons/48.png", "128": "icons/128.png" },
+  "externally_connectable": {
+    "matches": [
+      "https://ticket.1105093.xyz/ticket-fufu/*",
+      "https://bilibili.1105093.xyz/ticket-fufu/*",
+      "https://cpp.1105093.xyz/ticket-fufu/*",
+      "http://127.0.0.1:3000/*",
+      "http://localhost:3000/*"
+    ],
+    "ids": []
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'none'; connect-src 'none'"
+  }
+}

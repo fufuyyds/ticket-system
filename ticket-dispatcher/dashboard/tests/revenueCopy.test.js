@@ -69,7 +69,7 @@ test('剪贴板接口拒绝时使用隐藏文本框完成订单号复制', async
 })
 
 test('订单号使用清晰的无衬线数字字体并在按钮上显示复制结果', () => {
-  assert.match(source, /font-family:Inter,ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;/)
+  assert.match(source, /font-family:\s*var\(--font-ui\);/)
   assert.doesNotMatch(source, /\.order-strip code \{[^}]*font-family:ui-monospace/)
   assert.match(source, /copiedOrderId === String\(row\.xianyu_order_id\) \? '已复制' : '复制'/)
   assert.match(source, /\.strip-id button\.copied/)

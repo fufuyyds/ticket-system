@@ -12,7 +12,7 @@ test('审计页按活动批次和管理员下钻，并移除清空审计功能',
 
   assert.match(page, /buildAuditCampaigns\(/)
   assert.match(page, /mergeAuditApplicationRows\(store\.auditResults, store\.auditApplications\)/)
-  assert.match(page, /v-for="campaign in campaigns"/)
+  assert.match(page, /v-for="\(campaign, index\) in campaigns"/)
   assert.match(page, /v-for="\(manager, index\) in currentCampaign\.managers"/)
   assert.doesNotMatch(page, /clearAudit|清空审计/)
   assert.doesNotMatch(source('src/api.js'), /adminClearAudit|\/admin\/audit\/clear/)
@@ -26,7 +26,9 @@ test('审计页使用后端完整生命周期而不是仅取最近结果', () =>
   const api = source('src/api.js')
 
   assert.match(scheduler, /api\.navigationBootstrap\(\['audit'\]\)/)
-  assert.match(api, /historyAuditAttempts:\s*\(limit = 2000\)\s*=>\s*get\(`\/history\/audit-attempts\?limit=\$\{limit\}`\)/)
+  assert.match(api, /navigationBootstrap:\s*parts => get\(`\/admin\/navigation-bootstrap\?parts=/)
+  assert.match(scheduler, /const results = Array\.isArray\(audit\.results\)/)
+  assert.match(scheduler, /applyAuditSnapshot\(this, \{ results, applications \}\)/)
   for (const stage of ['抢票申请', '进程已启动', '已结束执行', '抢票成功']) {
     assert.match(page, new RegExp(stage))
   }
@@ -47,7 +49,8 @@ test('总抢票申请合并用户端与管理端提交并同步各层级文案',
   assert.match(page, /campaign\.applications/)
   assert.doesNotMatch(page, /已分配任务|<span>已分配<\/span>/)
   assert.match(scheduler, /const applications = Array\.isArray\(audit\.applications\)/)
-  assert.match(api, /historyAuditApplications:\s*\(limit = 2000\)\s*=>\s*get\(`\/history\/audit-applications\?limit=\$\{limit\}`\)/)
+  assert.match(api, /navigationBootstrap:\s*parts => get\(`\/admin\/navigation-bootstrap\?parts=/)
+  assert.match(scheduler, /applyAuditSnapshot\(this, \{ results, applications \}\)/)
 })
 
 test('审计页移除失败原因和密度切换，并按当前页刷新真实订单状态', () => {
@@ -91,15 +94,15 @@ test('成功订单展示平台下单时间并区分结果确认来源', () => {
   assert.doesNotMatch(page, /<li><time>\{\{ fullTime\(drawerOrder\.result_ts\) \}\}<\/time><span>Worker 返回抢票成功结果/)
 })
 
-test('同一活动使用可见时间按钮切换统计而不是管理员式下拉框', () => {
+test('每个活动下展开开抢批次，选择活动行返回汇总', () => {
   const page = source('src/components/AuditPanel.vue')
   const campaigns = source('src/auditCampaigns.js')
 
   assert.match(page, /aria-label="切换开抢时间"/)
-  assert.match(page, /v-for="window in saleWindowViews"/)
-  assert.match(page, /全部汇总/)
+  assert.match(page, /v-for="window in campaignBatches\(campaign\)"/)
+  assert.match(page, /function selectCampaign\(key\) \{[^}]*selectedSaleWindow\.value = 'all'/)
   assert.match(page, /saleWindowButtonLabel\(window\.deadline\)/)
-  assert.match(page, /:aria-pressed="selectedSaleWindow === String\(window\.deadline\)"/)
+  assert.match(page, /:aria-pressed="campaign\.key === selectedCampaignKey && selectedSaleWindow === String\(window\.deadline\)"/)
   assert.doesNotMatch(page, /<select[^>]*selectedSaleWindow/)
   assert.match(campaigns, /buildAuditSaleWindowViews/)
 })

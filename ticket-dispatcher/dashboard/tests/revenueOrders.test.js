@@ -5,8 +5,6 @@ import {
   attachRevenuePrices,
   attachRevenueCampaignPrices,
   buildRevenueCampaigns,
-  buildRevenueOrderRows,
-  filterRevenueRows,
   revenueOrderStatus,
   revenueSummary,
 } from '../src/revenueOrders.js'
@@ -45,7 +43,7 @@ function application(overrides = {}) {
 }
 
 test('收益中心只汇总带真实票务订单号的成功结果', () => {
-  const rows = buildRevenueOrderRows([
+  const rows = buildRevenueCampaigns([
     attempt(),
     attempt({
       job_id: 'job-failed',
@@ -61,7 +59,7 @@ test('收益中心只汇总带真实票务订单号的成功结果', () => {
       job_id: 'job-failed',
       xianyu_order_id: '3316528560039024991',
     }),
-  ])
+  ]).flatMap(campaign => campaign.revenue_rows)
 
   assert.equal(rows.length, 1)
   assert.equal(rows[0].xianyu_order_id, '3316528560039024990')
@@ -69,7 +67,7 @@ test('收益中心只汇总带真实票务订单号的成功结果', () => {
 })
 
 test('同一闲鱼订单关联多个成功票务订单时收益只计算一次', () => {
-  const rows = buildRevenueOrderRows([
+  const rows = buildRevenueCampaigns([
     attempt(),
     attempt({
       job_id: 'job-2',
@@ -85,7 +83,7 @@ test('同一闲鱼订单关联多个成功票务订单时收益只计算一次',
       job_id: 'job-2',
       ticket_count: 2,
     }),
-  ])
+  ]).flatMap(campaign => campaign.revenue_rows)
   const priced = attachRevenuePrices(rows, [{
     order_id: '3316528560039024990',
     amount_cents: 68800,
@@ -130,18 +128,6 @@ test('收益摘要把已核对、缓存待刷新与未取得金额分开统计',
   })
 })
 
-test('收益明细支持按管理员和闲鱼订单号筛选', () => {
-  const rows = attachRevenuePrices(buildRevenueOrderRows(
-    [attempt()],
-    [application()],
-  ), [{ order_id: '3316528560039024990', amount_cents: 10000 }])
-
-  assert.equal(filterRevenueRows(rows, { ownerId: '7' }).length, 1)
-  assert.equal(filterRevenueRows(rows, { ownerId: '8' }).length, 0)
-  assert.equal(filterRevenueRows(rows, { query: '3316528560' }).length, 1)
-  assert.equal(filterRevenueRows(rows, { query: '不存在' }).length, 0)
-})
-
 test('订单明细把闲鱼交易状态显示为业务标签', () => {
   assert.deepEqual(
     revenueOrderStatus({ xianyu_order_id: '1', price: { amount_cents: 100, status_text: '交易关闭，有退款' } }),
@@ -162,10 +148,10 @@ test('订单明细把闲鱼交易状态显示为业务标签', () => {
 })
 
 test('人工上报金额作为收益统计口径并保留闲鱼原金额', () => {
-  const rows = attachRevenuePrices(buildRevenueOrderRows(
+  const rows = attachRevenuePrices(buildRevenueCampaigns(
     [attempt()],
     [application()],
-  ), [{
+  ).flatMap(campaign => campaign.revenue_rows), [{
     order_id: '3316528560039024990',
     amount_cents: 65000,
     xianyu_amount_cents: 68800,

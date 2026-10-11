@@ -19,47 +19,39 @@
     </aside>
 
     <section class="console-main">
-      <section class="page-title console-page-title">
-        <div>
-          <p class="eyebrow">{{ sectionEyebrow }}</p>
-          <div class="console-title-line">
-            <h1>{{ sectionTitle }}</h1>
-            <BusinessSwitch />
-            <span class="console-freshness"><i></i>{{ consoleConnected ? '数据已同步 · 实时' : '数据连接中' }}</span>
-          </div>
-          <p class="console-title-copy">围绕申请审核、任务运行与实时日志组织的统一工作区。</p>
-        </div>
-        <div class="title-actions">
-          <button class="btn console-refresh-btn" type="button" :disabled="consoleRefreshing" @click="refreshConsole">
-            <svg :class="{ spinning: consoleRefreshing }" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/></svg>
-            {{ consoleRefreshing ? '刷新中…' : '刷新' }}
-          </button>
-          <button
-            ref="pushPanelTrigger"
-            class="btn"
-            :class="{ 'panel-active': pushDialogOpen }"
-            type="button"
-            aria-controls="console-utility-panel"
-            :aria-expanded="pushDialogOpen"
-            @click="openPushDialog"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
-            推送
-          </button>
-          <button
-            ref="createPanelTrigger"
-            class="btn primary"
-            :class="{ 'panel-active': createDialogOpen }"
-            type="button"
-            aria-controls="console-utility-panel"
-            :aria-expanded="createDialogOpen"
-            @click="toggleCreatePanel"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
-            创建申请
-          </button>
-        </div>
-      </section>
+      <PageHeader
+        :title="sectionTitle"
+        :ready="taskLoaded && (cppConsole || store.coreLoaded)"
+        :refreshing="consoleRefreshing"
+        :sync-state="pageSyncState"
+        :connection-state="cppConsole ? '' : store.connectionState"
+        @refresh="refreshConsole"
+      >
+        <button
+          ref="pushPanelTrigger"
+          class="btn"
+          :class="{ 'panel-active': pushDialogOpen }"
+          type="button"
+          aria-controls="console-utility-panel"
+          :aria-expanded="pushDialogOpen"
+          @click="openPushDialog"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M10 21h4"/></svg>
+          推送
+        </button>
+        <button
+          ref="createPanelTrigger"
+          class="btn primary"
+          :class="{ 'panel-active': createDialogOpen }"
+          type="button"
+          aria-controls="console-utility-panel"
+          :aria-expanded="createDialogOpen"
+          @click="toggleCreatePanel"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+          创建申请
+        </button>
+      </PageHeader>
 
       <template v-if="currentSection === 'overview'">
         <section class="overview-grid">
@@ -707,7 +699,7 @@
 </template>
 
 <script setup>
-import BusinessSwitch from './BusinessSwitch.vue'
+import PageHeader from './PageHeader.vue'
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
 import { formatWorkerLogSegments } from '../terminalLog'
 import { selectWorkerLogSnapshot } from '../logSnapshot'
@@ -732,6 +724,7 @@ import {
   instanceTaskSaleWindowTimestamp,
 } from '../instanceCampaignFilter'
 import { fetchOwnerDirectory, mergeOwnerDirectory, ownerRoleText } from '../ownerDirectory'
+import { isPageDataFresh, pageDataPolicy } from '../pageDataPolicy.js'
 import { createRefreshCoordinator } from '../refreshCoordinator'
 import { mergeAuditApplicationRows } from '../auditCampaigns.js'
 import { buildAccountActivityDirectory } from '../accountActivityDirectory.js'
@@ -764,6 +757,7 @@ const store = useSchedulerStore()
 const auth = useAdminAuth()
 const isSuperAdmin = auth.isSuperAdmin
 const canViewTeam = auth.canViewTeam
+const pageSyncState = computed(() => store.pageSyncState(props.cppConsole ? ['cpp'] : ['core', 'instances']))
 const consoleConnected = computed(() => props.cppConsole || store.connected)
 // 删除成功后的刷新可能仍会短暂返回旧快照；在本页生命周期内先隐藏该 Worker。
 const dismissedWorkerIds = ref(new Set())
@@ -814,6 +808,7 @@ let campaignClockTimer = null
 let taskRequestSeq = 0
 let taskAppliedSeq = 0
 let taskLoadSilent = true
+let taskLoadForce = false
 
 const runningCount = computed(() => instanceRows.value.filter(r => ['running', 'queued', 'busy', 'submitted'].includes(normalizedStatus(r))).length)
 const stoppedCount = computed(() => instanceRows.value.filter(r => [
@@ -835,8 +830,7 @@ const taskMessageClass = computed(() => (
 ))
 // 旧的 /instances 与 /settings 链接继续复用同一组件，但控制台统一呈现为单页工作台。
 const currentSection = computed(() => 'instances')
-const sectionTitle = computed(() => '抢票申请工作台')
-const sectionEyebrow = computed(() => 'Console / Live dispatch')
+const sectionTitle = computed(() => '任务调度')
 
 const instanceRows = computed(() => {
   // 任务尚未完成首次同步时不能把云 Worker 当成独立实例渲染，否则任务到达后会整卡跳变。
@@ -1145,13 +1139,16 @@ async function loadInstanceOwners() {
 
 const taskRefreshCoordinator = createRefreshCoordinator(async () => {
   const silent = taskLoadSilent
+  const force = taskLoadForce
   taskLoadSilent = true
-  const result = await loadPublicTasksNow({ silent })
+  taskLoadForce = false
+  const result = await loadPublicTasksNow({ silent, force })
   return result
 })
 
 function loadPublicTasks(options = {}) {
   if (!options.silent) taskLoadSilent = false
+  if (options.force) taskLoadForce = true
   return taskRefreshCoordinator.request().then(() => publicTasks.value)
 }
 
@@ -1164,7 +1161,7 @@ async function loadPublicTasksNow(options = {}) {
     const snapshot = props.cppConsole && props.cppRefresh
       ? await props.cppRefresh({ silent })
       : null
-    const tasks = props.cppConsole ? (snapshot?.tasks || []) : await store.refreshPublicTasks({ force: silent })
+    const tasks = props.cppConsole ? (snapshot?.tasks || []) : await store.refreshPublicTasks({ force: Boolean(options.force || silent) })
     // 慢请求不得覆盖后发先至的新快照。
     if (requestSeq >= taskAppliedSeq) {
       taskAppliedSeq = requestSeq
@@ -1222,7 +1219,7 @@ async function refreshConsole() {
     }
     await Promise.all([
       store.refreshAll(),
-      loadPublicTasks({ silent: false }),
+      loadPublicTasks({ silent: false, force: true }),
       loadInstanceOwners(),
     ])
   } finally {
@@ -1808,7 +1805,7 @@ async function openPushDialog() {
   createDialogOpen.value = false
   pushDialogOpen.value = true
   focusUtilityPanel(pushPanelTrigger.value)
-  if (!bhygLoaded.value) await loadBhygSettings()
+  if (!bhygLoaded.value || !isPageDataFresh(store.dataSync.settings, pageDataPolicy('settings'))) await loadBhygSettings()
 }
 
 function onConsoleKeydown(event) {
@@ -2297,14 +2294,6 @@ watch(filteredInstances, (rows) => {
   logFor.value = first ? rowWorkerId(first) : ''
 }, { immediate: true })
 
-async function togglePause(w) {
-  try {
-    if (w.paused) await api.workerResume(w.worker_id)
-    else await api.workerPause(w.worker_id)
-    store.refreshAll()
-  } catch (e) { await showNotice('操作失败: ' + (e.message || e), { title: '操作失败', tone: 'danger' }) }
-}
-
 async function toggleCloudInstance(row) {
   const taskId = row.task?.task_id
   if (!taskId || !canPowerCloudInstance(row)) return
@@ -2578,7 +2567,6 @@ function deleteTaskButtonLabel(row) {
 
 function isDone(t) { return ['success', 'failed', 'cancelled', 'terminated', 'rejected'].includes(t.status) }
 
-function stText(s) { return { idle: '空闲', busy: '忙碌', paused: '已暂停', offline: '离线' }[s] || s }
 function statusTxt(w) {
   if (w.status === 'busy') return '运行中'
   if (w.status === 'paused') return '已暂停'
@@ -2589,34 +2577,12 @@ function statusTxt(w) {
   if (r.success) return `成功 ${r.order_id || ''}`
   return `失败 ${r.reason || ''}`
 }
-function statusCls(w) {
-  if (w.status === 'busy') return 'ok'
-  if (w.status === 'offline') return 'stale'
-  const r = w.last_result
-  if (!r) return ''
-  return r.success ? 'ok' : 'stale'
-}
 function statusTitle(w) {
   const r = w.last_result
   if (!r) return ''
   return r.detail ? '点击查看详情' : (r.reason || '')
 }
-function hbTxt(ts) { if (!ts) return '—'; const a = Math.round(Date.now() / 1000 - ts); return a < 10 ? '刚刚' : a < 60 ? a + 's 前' : Math.round(a / 60) + 'm 前' }
-function hbCls(ts) { if (!ts) return ''; const a = Date.now() / 1000 - ts; return a > 30 ? 'stale' : a > 10 ? 'warn' : 'ok' }
 function fmtTs(ts) { if (!ts) return '—'; return new Date(ts * 1000).toLocaleString('zh-CN', { hour12: false, timeZone: 'Asia/Shanghai' }) }
-function fmtDeadline(ts) {
-  if (!ts) return ''
-  const d = new Date(ts * 1000)
-  const parts = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false }).formatToParts(d)
-  const p = Object.fromEntries(parts.map(x => [x.type, x.value]))
-  return `${p.month}-${p.day} ${p.hour}:${p.minute}`
-}
-function elapsed(ts) {
-  if (!ts) return ''
-  const a = Math.round(Date.now() / 1000 - ts)
-  return a < 60 ? a + 's' : Math.round(a / 60) + 'm'
-}
-
 watch(() => store.publicTasks, tasks => hydratePublicTasks(tasks))
 watch(() => props.cppSnapshot?.tasks, tasks => {
   if (props.cppConsole) hydratePublicTasks(tasks)
@@ -2730,12 +2696,6 @@ onUnmounted(() => {
 }
 .console-main {
   min-width: 0;
-}
-.console-page-title {
-  margin-bottom: 14px;
-}
-.title-spacer {
-  height: 22px;
 }
 .module-spacer {
   height: 17px;
@@ -3004,7 +2964,7 @@ onUnmounted(() => {
   border-radius: 999px;
   color: var(--muted);
   background: rgba(255,255,255,.72);
-  font-weight: 720;
+  font-weight: var(--font-semibold);
 }
 .buyer-chip.active {
   border-color: rgba(36,87,214,.35);
@@ -3076,7 +3036,7 @@ onUnmounted(() => {
   grid-column: 1 / -1;
   color: var(--muted);
   font-size: 12px;
-  font-weight: 760;
+  font-weight: var(--font-medium);
 }
 .instance-filter-bar .ui-select {
   width: 100%;
@@ -3087,7 +3047,7 @@ onUnmounted(() => {
   background: var(--solid-card);
   font: inherit;
   font-size: 13px;
-  font-weight: 720;
+  font-weight: var(--font-medium);
 }
 .instance-request-search {
   position: relative;
@@ -3121,7 +3081,7 @@ onUnmounted(() => {
   width: 100%;
   min-width: 0;
   min-height: 44px;
-  padding: 9px 34px 9px 38px;
+  padding: 9px 8px 9px 38px;
   border: 1px solid var(--border);
   border-radius: 12px;
   color: var(--ink);
@@ -3411,9 +3371,10 @@ onUnmounted(() => {
   white-space: pre-wrap;
   word-break: break-word;
 }
+/* 英文与数字使用等宽字体，中文回退到站点统一字体。 */
 .live-log-output {
   padding: 12px 10px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", var(--font-ui);
   font-size: 11px;
   line-height: 1.55;
   min-height: 520px;
@@ -3612,40 +3573,6 @@ onUnmounted(() => {
 }
 .console-index { display: none; }
 .console-main { width: 100%; }
-.console-page-title {
-  align-items: flex-end;
-  margin-bottom: 14px;
-}
-.console-title-line {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  flex-wrap: wrap;
-}
-.console-title-line h1 {
-  margin: 0;
-  font-size: 30px;
-  letter-spacing: -.025em;
-}
-.console-title-copy {
-  margin: 4px 0 0;
-  color: var(--muted);
-  font-size: 13px;
-}
-.console-freshness {
-  min-height: 26px;
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 3px 9px;
-  border: 1px solid rgba(15,159,154,.18);
-  border-radius: 999px;
-  color: var(--teal);
-  background: rgba(234,249,248,.74);
-  font-size: 12px;
-  font-weight: 760;
-}
-.console-freshness i,
 .campaign-kicker i,
 .campaign-countdown span i {
   width: 7px;
@@ -3655,9 +3582,6 @@ onUnmounted(() => {
   background: var(--teal);
   box-shadow: 0 0 0 4px rgba(15,159,154,.09);
 }
-.console-page-title .title-actions { flex-wrap: nowrap; }
-.console-page-title .btn { min-width: 0; }
-.console-page-title .btn svg,
 .console-bulk-btn svg,
 .request-control-title svg,
 .task-view-card svg,
@@ -3670,17 +3594,7 @@ onUnmounted(() => {
   stroke-linecap: round;
   stroke-linejoin: round;
 }
-.console-refresh-btn {
-  border-color: rgba(15,159,154,.2);
-  color: #177a76;
-  background: linear-gradient(135deg,rgba(255,255,255,.96),rgba(234,249,248,.92));
-}
-.console-refresh-btn svg.spinning { animation:console-refresh-spin .8s linear infinite; }
 @keyframes console-refresh-spin { to { transform:rotate(360deg); } }
-.console-page-title .panel-active {
-  border-color: rgba(36,87,214,.42);
-  box-shadow: 0 0 0 3px rgba(36,87,214,.1);
-}
 .instance-workspace {
   grid-template-columns: minmax(0, 1fr) 378px;
   gap: 14px;
@@ -3956,8 +3870,8 @@ onUnmounted(() => {
 .campaign-scope-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; }
 .campaign-scope-label {
   color: var(--muted);
-  font-size: 10px;
-  font-weight: 760;
+  font-size: 11px;
+  font-weight: var(--font-medium);
   white-space: nowrap;
 }
 .campaign-scope-control .ui-select {
@@ -3969,8 +3883,8 @@ onUnmounted(() => {
   border-radius: 8px;
   color: var(--ink);
   background-color: rgba(255,255,255,.9);
-  font-size: 11px;
-  font-weight: 720;
+  font-size: 12px;
+  font-weight: var(--font-medium);
 }
 .campaign-scope-control:focus-within {
   border-color: rgba(36,87,214,.42);
@@ -4000,8 +3914,10 @@ onUnmounted(() => {
   border-radius: 10px;
   color: var(--blue);
   background: var(--soft-blue);
-  font-size: 10px;
-  font-weight: 800;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: var(--font-medium);
+  line-height: 1.4;
   white-space: nowrap;
 }
 .console-bulk-btn.release {
@@ -4012,7 +3928,7 @@ onUnmounted(() => {
 .request-control-card .instance-filter-title,
 .console-filter-summary { display: none; }
 .request-control-card .instance-filter-bar {
-  grid-template-columns: minmax(0, 1fr) 132px;
+  grid-template-columns: minmax(0, 1fr) 144px;
   gap: 8px;
 }
 .request-control-card .instance-search-only { width: 100%; }
@@ -4118,7 +4034,6 @@ onUnmounted(() => {
   .console-detail-enter-from,.console-detail-leave-to,.console-detail-drawer.side-left.console-detail-enter-from,.console-detail-drawer.side-left.console-detail-leave-to { transform: translateY(28px); opacity: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .console-refresh-btn svg.spinning { animation:none; }
   .drawer-close,.console-detail-enter-active,.console-detail-leave-active { transition: none; }
 }
 @media (max-width: 1180px) {
@@ -4132,9 +4047,6 @@ onUnmounted(() => {
   .instance-card-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 700px) {
-  .console-page-title { display: grid; align-items: start; }
-  .console-page-title .title-actions { display: grid; grid-template-columns: auto 1fr 1fr; width: 100%; }
-  .console-title-line h1 { font-size: 25px; }
   .task-view-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .campaign-spotlight { min-height: 268px; grid-template-columns: 1fr; }
   .campaign-copy { padding: 20px 17px 10px; }
@@ -4143,7 +4055,7 @@ onUnmounted(() => {
   .campaign-countdown small { display: none; }
   .campaign-countdown strong { font-size: 19px; }
   .campaign-scope-control { min-height: 44px; grid-template-columns: 27px 52px minmax(0, 1fr); }
-  .campaign-scope-control .ui-select { min-height: 34px; height: auto; }
+  .campaign-scope-control .ui-select { min-height: 34px; height: auto; font-size: 12px; font-weight: var(--font-medium); }
   .request-control-card .instance-filter-bar { grid-template-columns: 1fr; }
   .request-control-card .instance-request-search { grid-column: 1 / -1; }
   .redesigned-control-layout .instance-tools { justify-content: flex-end; gap: 12px; }
@@ -4173,4 +4085,8 @@ onUnmounted(() => {
   .console-utility-enter-active,
   .console-utility-leave-active { transition: none; }
 }
+@media (max-width: 600px) {
+  .request-control-card .instance-request-search input { font-size: 16px; }
+}
+.request-control-card .instance-request-search input::placeholder { font-size: 12px; }
 </style>

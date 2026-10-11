@@ -1,0 +1,21 @@
+/* 为各页面的可用按钮补齐轻微的悬停反馈，保留组件原有的配色和效果。 */
+@media (hover: hover) and (pointer: fine) {
+  button:enabled:not([aria-disabled="true"]):hover {
+    filter: brightness(.96);
+  }
+
+  .business-switch button:enabled:not(.active):hover,
+  .status-filter button:enabled:not(.active):hover {
+    color: var(--blue);
+    background: var(--soft-blue);
+  }
+}
+
+.public-page button {
+  transition: color .16s ease, background-color .16s ease, border-color .16s ease,
+    box-shadow .16s ease, transform .16s ease, filter .16s ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .public-page button { transition: none; }
+}

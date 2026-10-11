@@ -4,9 +4,10 @@
 控制服务和按任务创建的云 Worker 组成。
 
 系统负责账号与购买人管理、用户申请、管理员审核、云实例创建、任务分发、运行状态、
-订单审计和收益统计。具体执行工作由独立 Worker 上的 BHYG 或 Biliticket 完成。
+订单审计和收益统计。具体执行工作由独立 Worker 上的 BHYG、Biliticket 或 CPPTicket 完成。
 
-> 本项目当前使用 Linux、systemd、Nginx 和 Redis 部署，不使用 Docker。
+> 当前使用 Linux、systemd、Nginx 和 Redis 部署；PostgreSQL 16 数据库通过 Docker Compose
+> 运行。API、云创建服务和 Worker 由 systemd 直接管理。
 
 ## 网站入口
 
@@ -16,6 +17,7 @@
 |---|---|---|---|
 | 管理端 | `/ticket-fufu/` | Worker、申请、实例、账号、审计、收益及管理员管理 | `dashboard/dist/admin/` |
 | 用户端 | `/bilibili/login.html` | 授权验证、Bilibili 登录、票务选择和申请管理 | `dashboard/dist/public/` |
+| CPP 用户端 | `/cpp/login.html` | CPP 登录、票务选择和申请管理 | `dashboard/dist/cpp/` |
 
 管理端包含以下主要模块：
 
@@ -26,6 +28,18 @@
 - 审计记录：按活动批次和管理员查看任务生命周期及真实订单状态；
 - 收益中心：按活动、管理员和成功订单汇总收益；
 - 管理系统：维护管理员层级、邀请码、用户授权码和管理资料。
+
+账号管理的「下载 Edge 扩展」提供可直接加载的扩展，网页传递加密登录资料，
+扩展无需连接后台即可在 InPrivate 中打开 B站。一个 Edge 配置一次使用一个账号，
+切换会关闭扩展打开的旧窗口；使用前需开启扩展的 InPrivate 权限并关闭其他私密窗口。
+发布前执行 `.venv/bin/python scripts/build_edge_extension.py`，再更新 API 和管理端构建。
+安装、通信与账号切换说明见 [`browser-extension/edge/README.md`](browser-extension/edge/README.md)。
+
+账号管理的「一键关注」位于登录状态筛选与每页数量之间。抽屉内可扫码添加多个
+被关注的 B站账号，再按活动勾选执行关注的账号，或全选全部账号。目标按当前管理员
+保存，仅记录 UID 与昵称，不加入购票号池。只有本人账号或超级管理员可操作的账号
+能执行关注；抽屉显示逐项结果，支持停止与仅重试失败项。关闭抽屉仍会继续当前队列，
+离开账号管理页或刷新网页会停止后续提交，已经提交的请求仍以 B站返回结果为准。
 
 用户端提供：
 
@@ -40,7 +54,8 @@
 ```text
 浏览器
   ├─ 管理端 /ticket-fufu/
-  └─ 用户端 /bilibili/login.html
+  ├─ B站用户端 /bilibili/login.html
+  └─ CPP 用户端 /cpp/login.html
                 │
                 v
           Nginx + HTTPS
@@ -48,20 +63,30 @@
                 v
        FastAPI 控制机（main.py api）
           ├─ 管理员鉴权和公开授权
-          ├─ SQLite / JSON 业务状态
-          ├─ 创建和回收阿里云 ECS
+          ├─ PostgreSQL 运行状态（Docker）
+          ├─ SQLite 管理鉴权与低频文件配置
+          ├─ 云创建任务入队与实例管理
           ├─ 提供带 token 的 Worker 源码包
           └─ Redis Streams
                 │
                 v
+       B站 / CPP 独立云创建服务
+                │ 创建 ECS 与初始化环境
+                v
        自动创建的云 Worker ECS
           ├─ main.py worker
-          └─ BHYG 或 Biliticket
+          └─ BHYG / Biliticket / CPPTicket
 ```
 
-API 控制机是控制面，不需要安装 `ticket-worker.service`。管理员批准申请后，API 会把
-cloud-init 写入新 ECS；ECS 再从 API 下载当前源码包、生成 Worker 环境文件、安装
-systemd 服务并通过 Redis 上报心跳。
+API 控制机是控制面，不需要安装 `ticket-worker.service`。管理员批准申请后，API 将
+云创建任务加入 Redis 队列，B站和 CPP 的独立云创建服务创建 ECS 并写入 cloud-init。
+ECS 再从 API 下载当前源码包、生成 Worker 环境文件、安装 systemd 服务并通过 Redis
+上报心跳。
+
+账号、公开申请、公开会话、审计结果和网页在线租约等运行状态使用 PostgreSQL。
+管理员身份、刷新令牌和邀请码等控制面数据仍使用 SQLite，低频配置保留 YAML/JSON。
+文件与 SQLite 存储实现也用于本地开发、测试和迁移；PostgreSQL Store 复用已有业务方法。
+数据归属及迁移、回滚说明见 [`docs/runtime_state_postgres.md`](docs/runtime_state_postgres.md)。
 
 仓库中的 `deploy/setup-worker.sh`、`deploy/install-worker.sh` 等 Worker 脚本只用于
 手工长驻 Worker 或镜像快照，不参与当前自动云 Worker 流程。
@@ -71,7 +96,8 @@ systemd 服务并通过 Redis 上报心跳。
 - 后端：Python、FastAPI、Uvicorn、Pydantic；
 - 前端：Vue 3、Vite、Pinia、Vue Router、ECharts；
 - 消息总线：Redis Streams；
-- 持久化：SQLite 和受控 JSON 状态文件；
+- 持久化：PostgreSQL 运行状态、SQLite 管理鉴权和受控 YAML/JSON 配置；
+- 数据库容器：Docker Compose、PostgreSQL 16；
 - 服务管理：systemd；
 - 公网入口：Nginx、TLS、Fail2ban；
 - 云 Worker：阿里云 ECS、cloud-init。
@@ -80,11 +106,12 @@ systemd 服务并通过 Redis 上报心跳。
 
 | 目录或文件 | 作用 |
 |---|---|
-| `main.py` | API、Worker 和状态查询入口 |
+| `main.py` | API、Worker、B站/CPP 云创建服务和状态查询入口 |
 | `src/` | 后端、调度、存储、云实例、Driver 和平台集成 |
 | `dashboard/` | 管理端和用户端 Vue 源码、测试及构建脚本 |
+| `browser-extension/` | Edge 账号扩展与通信、账号切换测试 |
 | `config/` | 本机业务数据、数据库、密钥和运行任务目录 |
-| `deploy/` | systemd、Nginx、Fail2ban 和 API/Worker 安装模板 |
+| `deploy/` | systemd、Nginx、Fail2ban、API/Worker 安装及 PostgreSQL Compose 配置 |
 | `scripts/` | 自检、健康监控和镜像辅助脚本 |
 | `tests/` | 后端与部署契约测试 |
 | `docs/` | API、部署、Driver、Converter 和专项说明 |
@@ -98,6 +125,7 @@ systemd 服务并通过 Redis 上报心跳。
 - Python 3.11 或更高版本；
 - Node.js `20.19+` 或 `22.12+`；
 - Redis 5.0 或更高版本，生产环境必须启用密码并限制来源地址；
+- PostgreSQL 16；使用仓库提供的本机数据库部署方式时，需要 Docker 和 Compose 插件；
 - Nginx 和有效 TLS 证书；
 - 自动云 Worker 需要可用的阿里云 ECS、VSwitch、安全组和镜像配置。
 
@@ -134,7 +162,7 @@ npm run dev
 
 ## 生产部署
 
-### 1. 安装依赖并构建两个网站
+### 1. 安装依赖并构建三个网站
 
 ```bash
 cd /root/ticket-system/ticket-dispatcher
@@ -148,8 +176,9 @@ npm run build
 cd ..
 ```
 
-`npm run build` 会分别构建管理端和用户端，并以原子方式更新正式入口，避免发布过程中
-出现短暂白屏。不要手工删除 `dashboard/dist/admin/` 或 `dashboard/dist/public/`。
+`npm run build` 分别构建管理端、B站用户端和 CPP 用户端，并以原子方式更新正式入口，
+保留旧哈希资源供已经打开的网页继续使用。不要手工删除 `dashboard/dist/admin/`、
+`dashboard/dist/public/` 或 `dashboard/dist/cpp/`。
 
 ### 2. 安装 API 服务
 
@@ -171,7 +200,21 @@ ADMIN_BOOTSTRAP_PASSWORD=<strong-password>
 这些初始化变量只在系统尚无超级管理员时生效。真实密码、AccessKey、Redis 密码、
 验证码密钥和下载 token 只能保存在 `/etc/ticket-dispatcher/api.env`，不得提交 Git。
 
-### 3. 配置自动云 Worker
+### 3. 配置 PostgreSQL 运行状态存储
+
+准备好 Docker 和 Compose 插件后，按
+[`docs/runtime_state_postgres.md`](docs/runtime_state_postgres.md) 部署或迁移数据库：
+
+```bash
+.venv/bin/python deploy/setup-runtime-postgres.py
+```
+
+该脚本创建 `ticket-dispatcher-postgres` 容器和持久卷，数据库端口仅绑定
+`127.0.0.1:5432`；迁移前暂停 API 写入并备份现有数据，核对后设置
+`TICKET_STATE_BACKEND=postgres` 并恢复服务。已有生产数据库应继续使用原持久卷，
+正常代码发布无需再次执行迁移。
+
+### 4. 配置自动云 Worker
 
 至少需要在 API 环境文件中填写：
 
@@ -201,7 +244,7 @@ CLOUD_BOOTSTRAP_URL=https://<domain>/public/cloud/bootstrap/<long-random-token>.
 - [`deploy/api.env.example`](deploy/api.env.example)
 - [`deploy/worker.env.example`](deploy/worker.env.example)
 
-### 4. 安装 Nginx 网关
+### 5. 安装 Nginx 网关
 
 先准备好域名对应的 TLS 证书，再执行：
 
@@ -216,7 +259,7 @@ sudo env SERVER_NAME=example.com ADMIN_PREFIX=/ticket-fufu \
 管理端源码目前以 `/ticket-fufu` 为固定前缀。如果要更换前缀，需要同步修改前端配置、
 重新构建，再使用相同的 `ADMIN_PREFIX` 安装 Nginx 和 Fail2ban 模板。
 
-### 5. 安装 Fail2ban 防护
+### 6. 安装 Fail2ban 防护
 
 ```bash
 sudo env ADMIN_PREFIX=/ticket-fufu deploy/install-fail2ban-guard.sh
@@ -238,15 +281,15 @@ sudo env ADMIN_PREFIX=/ticket-fufu deploy/install-fail2ban-guard.sh
 管理员批准一条用户申请后：
 
 1. API 固化任务工具、账号、场次和票档；
-2. API 生成唯一 Worker ID 和 ECS cloud-init；
+2. API 将云创建任务入队，独立云创建服务生成 Worker ID 并创建带 cloud-init 的 ECS；
 3. ECS 通过 HTTPS 下载初始化脚本与本机最新源码包；
 4. ECS 写入 `/etc/ticket-dispatcher/worker.env` 和 `ticket-worker.service`；
 5. Worker 连接 Redis，心跳上线并消费自己的任务；
 6. 执行结果、日志和状态通过 Redis 返回 API；
-7. 任务完成、取消或管理员释放后，API 回收对应 ECS。
+7. 任务完成、取消或管理员释放后，系统回收对应 ECS。
 
-BHYG 和 Biliticket 使用独立 Driver、配置和运行目录。一个 Worker 固定运行一种工具，
-系统会拒绝跨工具派单。Biliticket 当前只支持 Linux 环境下的实名非邮寄票。
+BHYG、Biliticket 和 CPPTicket 使用独立 Driver、配置和运行目录。一个 Worker 固定运行
+一种工具，系统会拒绝跨工具派单。Biliticket 当前只支持 Linux 环境下的实名非邮寄票。
 
 只有需要手工长驻 Worker 时才使用 [`deploy/README.md`](deploy/README.md) 中的安装流程。
 
@@ -255,8 +298,13 @@ BHYG 和 Biliticket 使用独立 Driver、配置和运行目录。一个 Worker 
 ```bash
 # 服务状态
 systemctl status ticket-dispatcher
+systemctl status ticket-dispatcher-provisioner
+systemctl status ticket-dispatcher-cpp-provisioner
 systemctl status nginx
 systemctl status fail2ban
+
+# PostgreSQL 容器状态
+docker ps --filter name=ticket-dispatcher-postgres
 
 # API 日志
 journalctl -u ticket-dispatcher -f
@@ -271,8 +319,8 @@ curl --fail http://127.0.0.1:8000/healthz
 .venv/bin/python main.py status
 ```
 
-修改 `/etc/ticket-dispatcher/api.env` 后必须重启 `ticket-dispatcher`。前端源码修改后必须
-重新执行 `npm run build`；只重启 API 不会更新静态资源。
+修改 `/etc/ticket-dispatcher/api.env` 后，重启 API 和读取该环境文件的两套云创建服务。
+前端源码修改后必须重新执行 `npm run build`；只重启 API 不会更新静态资源。
 
 ## 测试与发布前检查
 
@@ -282,7 +330,7 @@ curl --fail http://127.0.0.1:8000/healthz
 ./scripts/self_test.sh
 ```
 
-该脚本会检查 Python 语法、运行后端和前端测试、在临时目录构建两个网站、验证正式静态
+该脚本会检查 Python 语法、运行后端和前端测试、在临时目录构建三个网站、验证正式静态
 资源，并在检测到本机 API 时检查服务健康；不会修改正式业务数据或发布构建产物。
 
 也可以分别执行：
@@ -294,7 +342,7 @@ curl --fail http://127.0.0.1:8000/healthz
 # 前端
 npm test --prefix dashboard
 
-# 双网站正式构建
+# 管理端、B站用户端和 CPP 用户端正式构建
 npm run build --prefix dashboard
 ```
 
@@ -315,6 +363,7 @@ npm run build --prefix dashboard
 - [`docs/driver_development.md`](docs/driver_development.md)：Driver 接入；
 - [`docs/converter_development.md`](docs/converter_development.md)：任务配置转换；
 - [`docs/deploy_from_scratch.md`](docs/deploy_from_scratch.md)：当前生产部署；
+- [`docs/runtime_state_postgres.md`](docs/runtime_state_postgres.md)：PostgreSQL 运行状态、迁移与回滚；
 - [`docs/worker_snapshot_init.md`](docs/worker_snapshot_init.md)：手工 Worker 镜像流程；
 - [`docs/e2e_test_plan.md`](docs/e2e_test_plan.md)：端到端测试计划。
 

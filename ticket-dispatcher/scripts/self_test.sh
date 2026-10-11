@@ -96,20 +96,21 @@ step "运行前端测试"
 (cd "$ROOT/dashboard" && npm test)
 ok "前端测试通过"
 
-step "在临时目录构建管理端和用户端"
+step "在临时目录构建管理端、B站用户端和 CPP 用户端"
 BUILD_ROOT="$TMP_ROOT/dashboard-dist"
 mkdir -p "$BUILD_ROOT"
 (
   cd "$ROOT/dashboard"
   DASHBOARD_DIST_ROOT="$BUILD_ROOT" node node_modules/vite/bin/vite.js build --mode admin
   DASHBOARD_DIST_ROOT="$BUILD_ROOT" node node_modules/vite/bin/vite.js build --mode public
+  DASHBOARD_DIST_ROOT="$BUILD_ROOT" node node_modules/vite/bin/vite.js build --mode cpp
   DASHBOARD_DIST_ROOT="$BUILD_ROOT" DASHBOARD_REQUIRE_ADMIN=1 \
     node scripts/check-public-bundle.mjs
 )
 [[ -f "$BUILD_ROOT/admin/index.html" ]] || fail "临时管理端构建缺少入口"
 [[ -f "$BUILD_ROOT/public/public.html" ]] || fail "临时用户端构建缺少入口"
 [[ -f "$BUILD_ROOT/cpp/cpp.html" ]] || fail "临时 CPP 用户端构建缺少入口"
-ok "双入口隔离构建通过，未写入正式 dist"
+ok "三个入口隔离构建通过，未写入正式 dist"
 
 step "检查当前生产静态资源引用"
 node --input-type=module - "$ROOT/dashboard/dist" <<'JS'

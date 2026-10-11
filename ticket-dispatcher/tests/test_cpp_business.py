@@ -1603,7 +1603,9 @@ def test_cpp_frontend_is_a_separate_entry_and_switches_all_five_titles():
     assert "CppPublicPortal" in (root / "src/cpp-main.js").read_text(encoding="utf-8")
     for name in ("WorkerConsole", "AccountPanel", "AuditPanel", "RevenueCenter", "AdminManagement"):
         source = (root / f"src/components/{name}.vue").read_text(encoding="utf-8")
-        assert "<BusinessSwitch" in source
+        assert "<PageHeader" in source
+    header = (root / "src/components/PageHeader.vue").read_text(encoding="utf-8")
+    assert "<BusinessSwitch" in header
     app = (root / "src/App.vue").read_text(encoding="utf-8")
     assert "business.value === 'cpp'" in app
     assert "store.stop()" in app
@@ -1626,7 +1628,9 @@ def test_cpp_frontend_replicates_existing_admin_and_public_information_architect
     assert "ALLCPP 平台接口登录会话" not in public
     assert "cppticket 1.0.9（任务启动时）" not in public
     assert "cppticket 1.0.9 独立登录会话" not in public
-    assert "useSchedulerStore" not in admin
+    assert "useSchedulerStore" in admin
+    assert "store.cppSnapshot" in admin
+    assert "store.refreshCpp" in admin
 
 
 def test_cpp_catalog_and_xianyu_order_fields_stay_in_cpp_database(tmp_path):

@@ -53,7 +53,7 @@ test('上号详情在同一列表中标明并联合收集 B站与 CPP 活动批�
   assert.match(component, /const scopeKey = `\$\{business\}:\$\{taskScopeKey\}`/)
   assert.match(component, /group\.business === 'cpp' \? 'CPP' : 'B站'/)
   assert.match(component, /business: group\.business/)
-  assert.match(component, /Promise\.all\(\[\s*store\.refreshPublicTasks\(\{ force \}\),\s*api\.cppBootstrap\(\)/s)
+  assert.match(component, /Promise\.all\(\[\s*store\.refreshPublicTasks\(\{ force \}\),\s*store\.refreshCpp\(\{ force \}\)/s)
 })
 
 test('商品 ID 输入框缩为单列并与规格筛选和查询按钮并排', () => {
@@ -86,9 +86,7 @@ test('上号详情标题使用其他管理分区的紧凑尺寸且状态顺序�
     assert.ok(current > previous, `${option} 顺序不正确`)
     previous = current
   }
-  assert.match(component, /\.order-gap-head \{[\s\S]*?min-height: 72px;/)
-  assert.match(component, /\.order-gap-head h2 \{[\s\S]*?font-size: 17px;/)
-  assert.doesNotMatch(component, /\.order-gap-head \{[^}]*background: linear-gradient/)
+  assert.match(component, /<ManagementSectionHeader eyebrow="Order reconciliation" title="上号详情"/)
 })
 
 test('上号详情只展示控制台缺失订单并提供加载、空结果和错误反馈', () => {

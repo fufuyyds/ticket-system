@@ -1506,20 +1506,6 @@ class AdminAuthService:
             return users
         return [user for user in users if int(user["id"]) in visible_ids]
 
-    def owner_choices(self) -> list[dict[str, Any]]:
-        """返回可承接客户数据的管理员，用于超级管理员调整归属。"""
-        return [
-            {
-                "id": user["id"],
-                "username": user["username"],
-                "role": user["role"],
-                "agent_level": user["agent_level"],
-                "parent_admin_id": user["parent_admin_id"],
-                "active": user["active"],
-            }
-            for user in self.list_users()
-        ]
-
     def default_owner_id(self) -> int:
         """历史数据统一归给最早创建的超级管理员。"""
         with self._connect() as db:

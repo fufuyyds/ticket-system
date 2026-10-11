@@ -176,6 +176,12 @@ class Store:
                 key         TEXT PRIMARY KEY,
                 value       REAL
             );
+            CREATE TABLE IF NOT EXISTS bilibili_follow_targets (
+                owner_admin_id BIGINT NOT NULL,
+                uid TEXT NOT NULL,
+                username TEXT NOT NULL,
+                PRIMARY KEY (owner_admin_id, uid)
+            );
             CREATE TABLE IF NOT EXISTS order_status_history (
                 account_id  TEXT NOT NULL,
                 order_id    TEXT NOT NULL,
@@ -611,6 +617,32 @@ class Store:
             self.conn.rollback()
             log.warning("record_worker_event 失败: %s", e)
             return False
+
+    @_serialized
+    def list_follow_targets(self, owner_admin_id: int) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT uid,username FROM bilibili_follow_targets WHERE owner_admin_id=? ORDER BY uid",
+            (owner_admin_id,),
+        ).fetchall()
+        return [{"uid": row[0], "username": row[1]} for row in rows]
+
+    @_serialized
+    def save_follow_target(self, owner_admin_id: int, uid: str, username: str) -> dict:
+        self.conn.execute(
+            "INSERT INTO bilibili_follow_targets(owner_admin_id,uid,username) VALUES(?,?,?) "
+            "ON CONFLICT(owner_admin_id,uid) DO UPDATE SET username=excluded.username",
+            (owner_admin_id, uid, username),
+        )
+        self.conn.commit()
+        return {"uid": uid, "username": username}
+
+    @_serialized
+    def delete_follow_target(self, owner_admin_id: int, uid: str) -> None:
+        self.conn.execute(
+            "DELETE FROM bilibili_follow_targets WHERE owner_admin_id=? AND uid=?",
+            (owner_admin_id, uid),
+        )
+        self.conn.commit()
 
     @_serialized
     def record_operation(self, action: str, label: str = "", task_id: str = "",

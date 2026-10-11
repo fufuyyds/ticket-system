@@ -216,6 +216,10 @@ class PostgresStore(Store):
                 CREATE TABLE IF NOT EXISTS audit_meta (
                     key TEXT PRIMARY KEY, value DOUBLE PRECISION
                 );
+                CREATE TABLE IF NOT EXISTS bilibili_follow_targets (
+                    owner_admin_id BIGINT NOT NULL, uid TEXT NOT NULL,
+                    username TEXT NOT NULL, PRIMARY KEY (owner_admin_id, uid)
+                );
                 CREATE TABLE IF NOT EXISTS order_status_history (
                     account_id TEXT NOT NULL, order_id TEXT NOT NULL, status BIGINT,
                     refund_status BIGINT DEFAULT 0, status_text TEXT, state TEXT,
@@ -244,6 +248,7 @@ class PostgresStore(Store):
             "attempts", "results", "worker_events", "operation_events",
             "audit_applications", "worker_logs", "audit_meta",
             "order_status_history",
+            "bilibili_follow_targets",
         }
         if table not in allowed:
             raise ValueError("unknown audit table")
@@ -255,7 +260,7 @@ class PostgresStore(Store):
     def truncate_for_test(self) -> None:
         with _pool().connection() as connection:
             connection.execute(
-                "TRUNCATE order_status_history,audit_meta,worker_logs,"
+                "TRUNCATE bilibili_follow_targets,order_status_history,audit_meta,worker_logs,"
                 "audit_applications,operation_events,worker_events,results,attempts "
                 "RESTART IDENTITY"
             )
@@ -263,4 +268,3 @@ class PostgresStore(Store):
     def close(self):
         # The shared application pool is closed by close_state_pool().
         return None
-

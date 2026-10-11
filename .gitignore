@@ -1,15 +1,39 @@
 # Runtime and local secrets
 **/config/
 **/.env
+**/.env.*
+**/*.env
+!**/.env.example
+!**/.env.*.example
+!**/.env.template
 **/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
 **/*.db
+**/*.db-wal
+**/*.db-shm
+**/*.db-journal
 **/*.sqlite*
 **/__pycache__/
 **/*.pyc
 **/.venv/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.coverage
+**/.coverage.*
+**/htmlcov/
 **/node_modules/
 **/dist/
 **/*.log
+
+# Keep only encrypted backups, checksums and documentation
+/secure-backups/*
+!/secure-backups/*.tar.gz.gpg
+!/secure-backups/*.sha256
+!/secure-backups/README.md
+
 # Local previews and screenshots
 **/*preview*.html
 **/*redesign*.html

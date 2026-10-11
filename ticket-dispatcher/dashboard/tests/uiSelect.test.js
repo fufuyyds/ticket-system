@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { runInNewContext } from 'node:vm'
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const source = path => readFileSync(resolve(root, path), 'utf8')
@@ -47,7 +48,7 @@ test('UiSelect 的箭头区域属于完整点击面且短选项名称不被截�
 
   assert.match(component, /<button[\s\S]*?class="ui-select ui-select-trigger"[\s\S]*?@click="toggle"/)
   assert.doesNotMatch(component, /<div[\s\S]*?class="ui-select"/)
-  assert.match(component, /\.ui-select \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\) 32px;/)
+  assert.match(component, /\.ui-select \{[\s\S]*?grid-template-columns: minmax\(0, 1fr\) 20px;/)
   assert.match(component, /:title="selectedTitle"/)
   assert.doesNotMatch(component, /\.ui-select-chevron \{[\s\S]*?pointer-events: none;/)
   assert.match(workerConsole, /\.program-select \{[\s\S]*?width: 148px;/)
@@ -62,11 +63,11 @@ test('UiSelect 多选模式保留弹层并通过勾选状态汇总已选项', ()
   assert.match(component, /`已选 \$\{selectedOptions\.value\.length\} 项`/)
 })
 
-test('所有管理端下拉都使用较小字号完整换行，不显示省略号', () => {
+test('所有管理端下拉使用紧凑字号并完整换行，不显示省略号', () => {
   const component = source('src/components/UiSelect.vue')
 
   assert.doesNotMatch(component, /text-overflow:\s*ellipsis/)
-  assert.match(component, /\.ui-select-value \{[\s\S]*?font-size: 11px;[\s\S]*?white-space: normal;/)
+  assert.match(component, /\.ui-select-value \{[\s\S]*?font-size: 12px;[\s\S]*?white-space: normal;/)
   assert.match(component, /\.ui-select-option > span \{[\s\S]*?white-space: normal;/)
 })
 
@@ -80,4 +81,30 @@ test('所有自定义下拉重新打开时把已选项置于可视区顶部', ()
     assert.match(select, /function open(?:Menu)?\([\s\S]*?scrollActiveIntoView\('start'\)/)
     assert.doesNotMatch(select, /scrollTop\s*=\s*active\.offsetTop|active\.scrollIntoView/)
   }
+})
+
+test('打开下拉时窗口滚动和缩放会重新定位，菜单内部滚动保持位置', () => {
+  const component = source('src/components/UiSelect.vue')
+  const handler = component.match(/function onViewportChange\(event\) \{[\s\S]*?\n\}/)?.[0]
+  assert.ok(handler)
+  class DomNode {}
+  const inside = new DomNode()
+  const open = { value: true }
+  let positions = 0
+  const onViewportChange = runInNewContext(`${handler}; onViewportChange`, {
+    open,
+    Node: DomNode,
+    menu: { value: { contains(target) { assert.ok(target instanceof DomNode); return target === inside } } },
+    updateMenuPosition() { positions += 1 },
+  })
+
+  onViewportChange({ type: 'resize', target: {} })
+  onViewportChange({ type: 'scroll', target: {} })
+  onViewportChange({ type: 'scroll', target: new DomNode() })
+  assert.equal(positions, 3)
+  onViewportChange({ type: 'scroll', target: inside })
+  assert.equal(positions, 3)
+  open.value = false
+  onViewportChange({ type: 'resize', target: {} })
+  assert.equal(positions, 3)
 })

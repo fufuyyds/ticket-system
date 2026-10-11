@@ -54,10 +54,6 @@ export function clearAuthSession() {
   state.ready = true
 }
 
-export function markAuthPending() {
-  state.ready = false
-}
-
 export function accessToken() {
   return state.accessToken
 }

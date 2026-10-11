@@ -1,65 +1,23 @@
 <template>
   <section class="management-page">
-    <div class="page-title section-page-title management-title">
-      <div>
-        <p class="eyebrow">Administration</p>
-        <div class="title-line">
-          <h1>管理系统</h1>
-          <BusinessSwitch />
-          <span class="freshness" :class="{ pending: refreshPending }"><i></i>{{ refreshPending ? '正在刷新' : '管理数据已同步' }}</span>
+    <PageHeader title="管理中心" :sync-state="pageSyncState" :ready="store.managementLoaded" :refreshing="refreshPending" @refresh="refreshAll().catch(() => {})">
+      <div v-if="auth.isActualSuperAdmin.value" class="perspective-switcher" aria-label="管理端身份视角">
+        <div role="group" aria-label="选择管理端身份视角">
+          <button
+            type="button"
+            :class="{ active: isSuperAdminPerspective }"
+            :aria-pressed="isSuperAdminPerspective"
+            @click="setGlobalPerspective(MANAGEMENT_PERSPECTIVE.SUPER_ADMIN)"
+          >超级管理员</button>
+          <button
+            type="button"
+            :class="{ active: !isSuperAdminPerspective }"
+            :aria-pressed="!isSuperAdminPerspective"
+            @click="setGlobalPerspective(MANAGEMENT_PERSPECTIVE.LEVEL_ONE)"
+          >一级代理</button>
         </div>
       </div>
-      <div class="management-title-actions">
-        <div v-if="auth.isActualSuperAdmin.value" class="perspective-switcher" aria-label="管理端身份视角">
-          <span>当前视角</span>
-          <div role="group" aria-label="选择管理端身份视角">
-            <button
-              type="button"
-              :class="{ active: isSuperAdminPerspective }"
-              :aria-pressed="isSuperAdminPerspective"
-              @click="setGlobalPerspective(MANAGEMENT_PERSPECTIVE.SUPER_ADMIN)"
-            >超级管理员</button>
-            <button
-              type="button"
-              :class="{ active: !isSuperAdminPerspective }"
-              :aria-pressed="!isSuperAdminPerspective"
-              @click="setGlobalPerspective(MANAGEMENT_PERSPECTIVE.LEVEL_ONE)"
-            >一级代理</button>
-          </div>
-        </div>
-        <button class="btn refresh-button" type="button" :disabled="refreshPending" @click="refreshAll">
-          <svg :class="{ spinning: refreshPending }" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v6h-6"/></svg>
-          {{ refreshPending ? '刷新中' : '刷新数据' }}
-        </button>
-      </div>
-    </div>
-
-    <section class="management-overview" aria-label="管理入口概览">
-      <article class="card invitation-card">
-        <div class="invitation-copy">
-          <p class="eyebrow">Invitation code</p>
-          <h2>我的管理端邀请码</h2>
-          <p>新账号注册时填写，系统会自动确定代理层级与所属团队。</p>
-        </div>
-        <div class="invitation-value">
-          <small>当前邀请码</small>
-          <code>{{ ownInvitationCode || '读取中' }}</code>
-          <button class="btn" type="button" :disabled="!ownInvitationCode" @click="copyInvitationCode(ownInvitationCode, '我的')">复制邀请码</button>
-        </div>
-      </article>
-
-      <article class="card xianyu-quick-card">
-        <span class="xianyu-logo" aria-hidden="true">
-          <svg viewBox="0 0 24 24"><path d="M7 8.5a5 5 0 0 1 10 0v3.7a4.8 4.8 0 0 1-4.8 4.8h-.4A4.8 4.8 0 0 1 7 12.2V8.5Z"/><path d="M9 21h6M12 17v4"/><path d="M9.5 10.5h.01M14.5 10.5h.01"/></svg>
-        </span>
-        <div class="xianyu-quick-copy">
-          <small>收益核对账户</small>
-          <strong>{{ xianyuSession.connected ? (xianyuSession.account_name || '闲鱼已连接') : '闲鱼尚未登录' }}</strong>
-          <span>{{ xianyuSession.connected ? `最近验证：${formatTime(xianyuSession.verified_at)}` : '扫码后可在收益中心核对实付金额' }}</span>
-        </div>
-        <button class="btn" type="button" @click="managementSection = 'xianyu'">{{ canManageOwnXianyu(auth.state.user) ? '管理登录' : '查看账号' }}</button>
-      </article>
-    </section>
+    </PageHeader>
 
     <div class="management-workspace">
       <aside class="card management-ledger" aria-label="管理系统分区">
@@ -79,6 +37,7 @@
             <span class="ledger-icon" aria-hidden="true">
               <svg v-if="section.key === 'agents'" viewBox="0 0 24 24"><path d="M16 18a4 4 0 0 0-8 0M12 3a4 4 0 1 0 0 8"/><path d="M18 8a3 3 0 0 1 0 6M6 8a3 3 0 0 0 0 6"/></svg>
               <svg v-else-if="section.key === 'xianyu'" viewBox="0 0 24 24"><path d="M7 8.5a5 5 0 0 1 10 0v3.7a4.8 4.8 0 0 1-4.8 4.8h-.4A4.8 4.8 0 0 1 7 12.2V8.5Z"/><path d="M9 21h6M12 17v4"/></svg>
+              <svg v-else-if="section.key === 'servers'" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01"/></svg>
               <svg v-else-if="section.key === 'order-gap'" viewBox="0 0 24 24"><path d="M5 4h14v16H5Z"/><path d="M8 8h8M8 12h5M8 16h3"/><path d="m15 15 1.8 1.8L20 13.5"/></svg>
               <svg v-else viewBox="0 0 24 24"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V9a2 2 0 0 0 0 4v3.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5V13a2 2 0 0 0 0-4Z"/><path d="M9 8v8"/></svg>
             </span>
@@ -93,21 +52,19 @@
 
         <section v-show="managementSection === 'agents'" class="directory-layout" aria-label="代理账号与详情">
           <article class="card manager-list">
-            <div class="manager-directory-head">
-              <div>
-                <p class="eyebrow">Administrator directory</p>
-                <h2>代理账号与层级</h2>
-              </div>
-              <div class="manager-tools">
-                <label class="admin-search">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
-                  <input v-model.trim="query" type="search" placeholder="搜索代理、邮箱或邀请码" aria-label="搜索代理">
-                </label>
+            <ManagementSectionHeader eyebrow="Administrator directory" title="代理账号与层级">
+              <template #actions>
                 <button v-if="managementCanEdit" class="btn primary add-agent-button" type="button" @click="openInviteDrawer($event.currentTarget)">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
                   新增代理
                 </button>
-              </div>
+              </template>
+            </ManagementSectionHeader>
+            <div class="manager-list-toolbar">
+              <label class="admin-search">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>
+                <input v-model.trim="query" type="search" placeholder="搜索代理、邮箱或邀请码" aria-label="搜索代理">
+              </label>
             </div>
 
             <div class="manager-list-body">
@@ -242,17 +199,15 @@
         </section>
 
         <article class="card xianyu-card" v-show="managementSection === 'xianyu'">
-          <div class="management-head xianyu-head">
-            <div>
-              <p class="eyebrow">Xianyu connection</p>
-              <h2>闲鱼账号</h2>
-              <p>扫码登录后，收益中心可按成功订单上的闲鱼订单号核对实付金额。</p>
-            </div>
-            <mark class="xianyu-directory-summary">
-              <strong>{{ visibleXianyuAccounts.filter(item => item.session.connected).length }}</strong>
-              <span>/ {{ visibleXianyuAccounts.length }} 已连接</span>
-            </mark>
-          </div>
+          <ManagementSectionHeader eyebrow="Xianyu accounts" title="闲鱼账号">
+            <template #actions>
+              <mark class="xianyu-directory-summary">
+                <strong>{{ visibleXianyuAccounts.filter(item => item.session.connected).length }}</strong>
+                <span>/ {{ visibleXianyuAccounts.length }} 已连接</span>
+              </mark>
+            </template>
+          </ManagementSectionHeader>
+          <p class="management-section-note">扫码登录后，收益中心可按成功订单上的闲鱼订单号核对实付金额。</p>
 
           <div class="xianyu-directory">
             <article v-for="item in visibleXianyuAccounts" :key="item.user.id" class="xianyu-account">
@@ -278,6 +233,8 @@
           </div>
           <p v-if="xianyuMessage" class="management-message xianyu-message" :class="{ error: xianyuMessageType === 'error' }" role="status">{{ xianyuMessage }}</p>
         </article>
+
+        <CloudServerSettings v-if="managementCanEdit && managementSection === 'servers'" ref="cloudSettingsPanel" />
 
         <XianyuOrderGap
           v-show="managementSection === 'order-gap'"
@@ -314,13 +271,10 @@
     </Transition>
 
         <article class="card ticket-catalog-card" v-show="managementSection === 'catalog'">
-      <div class="management-head catalog-head">
-        <div>
-          <h2>添加票务</h2>
-          <p>添加后会立即出现在用户端；用户点击名称后即可选择场次和票档。</p>
-        </div>
-        <mark class="catalog-count">{{ catalogTickets.length }} 个票务</mark>
-      </div>
+      <ManagementSectionHeader eyebrow="Public tickets" title="公开票务">
+        <template #actions><mark class="catalog-count">{{ catalogTickets.length }} 个票务</mark></template>
+      </ManagementSectionHeader>
+      <p class="management-section-note">添加后会立即出现在用户端；用户点击名称后即可选择场次和票档。</p>
 
       <div v-if="managementCanEdit" class="catalog-workflow">
         <section class="catalog-step">
@@ -438,8 +392,10 @@
 </template>
 
 <script setup>
-import BusinessSwitch from './BusinessSwitch.vue'
-import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, reactive, ref } from 'vue'
+import PageHeader from './PageHeader.vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
+import CloudServerSettings from './CloudServerSettings.vue'
+import ManagementSectionHeader from './ManagementSectionHeader.vue'
 import { api } from '../api'
 import { useAdminAuth } from '../auth'
 import { useBusinessMode } from '../businessMode.js'
@@ -458,6 +414,10 @@ const auth = useAdminAuth()
 const store = useSchedulerStore()
 const { business } = useBusinessMode()
 const isCppBusiness = computed(() => business.value === 'cpp')
+const pageSyncState = computed(() => store.pageSyncState(['management'], [
+  ...(isCppBusiness.value ? ['cppCatalog'] : []),
+  ...(managementSection.value === 'servers' ? ['cloudSettings'] : []),
+]))
 const cachedManagementUsers = store.managementUsersLoaded
   ? store.managementUsers
   : store.adminUsers
@@ -507,9 +467,10 @@ let xianyuPollTimer = null
 let messageTimer = null
 let managementRefreshPromise = null
 const managementSection = ref('agents')
+const cloudSettingsPanel = ref(null)
 
 const refreshPending = computed(() => (
-  loading.value || catalogLoading.value || xianyuLoading.value
+  loading.value || catalogLoading.value || xianyuLoading.value || cloudSettingsPanel.value?.busy
 ))
 const isSuperAdminPerspective = computed(() => (
   auth.isSuperAdmin.value
@@ -527,7 +488,11 @@ const managementSections = computed(() => [
   { key: 'xianyu', label: '闲鱼账号', note: `${visibleXianyuAccounts.value.filter(item => item.session.connected).length} 个已连接` },
   { key: 'order-gap', label: '上号详情', note: '核对控制台缺失订单' },
   { key: 'catalog', label: '公开票务', note: `${catalogTickets.value.length} 个票务` },
+  ...(managementCanEdit.value ? [{ key: 'servers', label: '服务器配置', note: '阿里云账号与审批创建配置' }] : []),
 ])
+watch(managementCanEdit, editable => {
+  if (!editable && managementSection.value === 'servers') managementSection.value = 'agents'
+})
 const sortedUsers = computed(() => sortManagementUsers(users.value, auth.state.user))
 const selectedUser = computed(() => (
   selectManagementUser(perspectiveUsers.value, selectedUserId.value, auth.state.user)
@@ -658,7 +623,10 @@ function ensureSelectedUser() {
   )?.id ?? null
 }
 
-function hydrateManagementCache() {
+function hydrateManagementCache({ silent = false } = {}) {
+  const selectedIdBeforeRefresh = selectedUser.value?.id ?? null
+  const preserveCodeDraft = silent && codeChanged.value
+  const preserveRoleDraft = silent && roleChanged.value
   if (store.managementUsersLoaded) users.value = [...store.managementUsers]
   ownInvitationCode.value = store.managementInvitationCode || ''
   xianyuSession.value = store.revenueSession || { connected: false, account_name: '', verified_at: 0 }
@@ -666,9 +634,24 @@ function hydrateManagementCache() {
   if (!isCppBusiness.value) catalogTickets.value = Array.isArray(store.ticketCatalog) ? [...store.ticketCatalog] : []
   ensureSelectedUser()
   if (selectedUser.value) {
-    codeDraft.value = selectedUser.value.authorization_code || ''
-    roleDraft.value = roleValueFor(selectedUser.value)
+    const sameSelection = String(selectedUser.value.id) === String(selectedIdBeforeRefresh)
+    if (!sameSelection || !preserveCodeDraft) codeDraft.value = selectedUser.value.authorization_code || ''
+    if (!sameSelection || !preserveRoleDraft) roleDraft.value = roleValueFor(selectedUser.value)
   }
+}
+
+watch(() => [store.managementUsers, store.managementXianyuSessions, store.revenueSession, store.ticketCatalog], () => {
+  if (store.managementLoaded) hydrateManagementCache({ silent: true })
+})
+watch(() => [business.value, store.cppTicketCatalog, store.ticketCatalog], () => {
+  catalogTickets.value = [...(isCppBusiness.value ? store.cppTicketCatalog : store.ticketCatalog)]
+}, { immediate: true })
+
+function updateCatalogCache() {
+  if (isCppBusiness.value) store.cppTicketCatalog = [...catalogTickets.value]
+  else store.ticketCatalog = [...catalogTickets.value]
+  store.invalidateNavigationParts(['management', isCppBusiness.value ? 'cppCatalog' : 'ticketCatalog', 'cpp'])
+  store.persistBusinessSnapshot()
 }
 
 function levelOneParents(target) {
@@ -794,6 +777,7 @@ async function loadUsers({ force = true, silent = false } = {}) {
     users.value = await api.adminManagementUsers()
     store.managementUsers = [...users.value]
     store.managementUsersLoaded = true
+    store.invalidateNavigationParts(['management', 'adminUsers', 'cpp'])
     store.persistBusinessSnapshot()
     ensureSelectedUser()
     if (selectedUser.value) {
@@ -814,19 +798,6 @@ function setCatalogMessage(text, type = 'info') {
   catalogMessageType.value = type
 }
 
-async function loadCatalog({ force = true, silent = false } = {}) {
-  if (!silent) catalogLoading.value = true
-  try {
-    catalogTickets.value = isCppBusiness.value
-      ? await api.cppTicketCatalog()
-      : await store.refreshTicketCatalog({ force })
-  } catch (error) {
-    setCatalogMessage(error.message || String(error), 'error')
-  } finally {
-    if (!silent) catalogLoading.value = false
-  }
-}
-
 async function runManagementRefresh({ force = true, silent = false } = {}) {
   void force
   if (!silent) {
@@ -838,14 +809,13 @@ async function runManagementRefresh({ force = true, silent = false } = {}) {
   const preserveCodeDraft = silent && codeChanged.value
   const preserveRoleDraft = silent && roleChanged.value
   try {
-    const payload = await api.navigationBootstrap(['management'])
-    store.applyNavigationBootstrap(payload)
+    await store.ensureNavigationParts(['management', ...(isCppBusiness.value ? ['cppCatalog'] : [])], { force: true })
     users.value = [...store.managementUsers]
     ownInvitationCode.value = store.managementInvitationCode || ''
     xianyuSession.value = store.revenueSession || { connected: false, account_name: '', verified_at: 0 }
     xianyuSessions.value = [...store.managementXianyuSessions]
     catalogTickets.value = isCppBusiness.value
-      ? await api.cppTicketCatalog()
+      ? [...store.cppTicketCatalog]
       : [...store.ticketCatalog]
     ensureSelectedUser()
     if (selectedUser.value) {
@@ -853,6 +823,7 @@ async function runManagementRefresh({ force = true, silent = false } = {}) {
       if (!sameSelection || !preserveCodeDraft) codeDraft.value = selectedUser.value.authorization_code || ''
       if (!sameSelection || !preserveRoleDraft) roleDraft.value = roleValueFor(selectedUser.value)
     }
+    if (managementSection.value === 'servers') await cloudSettingsPanel.value?.reload()
     setMessage('')
   } catch (error) {
     setMessage(error.message || String(error), 'error')
@@ -874,31 +845,6 @@ function refreshAll(options = {}) {
   })
   const finalizedRequest = managementRefreshPromise
   return finalizedRequest
-}
-
-async function loadOwnInvitationCode() {
-  try {
-    const result = await api.adminInvitationCode()
-    ownInvitationCode.value = result.invitation_code || ''
-    store.managementInvitationCode = ownInvitationCode.value
-    store.persistBusinessSnapshot()
-  } catch (error) {
-    setMessage(error.message || String(error), 'error')
-  }
-}
-
-async function loadXianyuSession({ silent = false } = {}) {
-  if (!silent) xianyuLoading.value = true
-  try {
-    xianyuSession.value = await api.xianyuSession()
-    store.revenueSession = xianyuSession.value
-    store.persistBusinessSnapshot()
-  } catch (error) {
-    xianyuMessage.value = error.message || String(error)
-    xianyuMessageType.value = 'error'
-  } finally {
-    if (!silent) xianyuLoading.value = false
-  }
 }
 
 async function loadXianyuSessions() {
@@ -1081,6 +1027,7 @@ async function createCatalogItem() {
         : Number(catalogForm.project_id),
     })
     catalogTickets.value.push(created)
+    updateCatalogCache()
     catalogForm.display_name = ''
     catalogForm.project_id = ''
     catalogLookupResult.value = null
@@ -1111,6 +1058,7 @@ async function saveRename(ticket) {
     const rename = isCppBusiness.value ? api.cppTicketCatalogRename : api.adminTicketCatalogRename
     const renamed = await rename(ticket.project_id, renameDraft.value)
     catalogTickets.value = catalogTickets.value.map(item => item.project_id === renamed.project_id ? renamed : item)
+    updateCatalogCache()
     cancelRename()
     setCatalogMessage(`已更新票务名称为“${renamed.display_name}”`)
   } catch (error) {
@@ -1128,6 +1076,7 @@ async function deleteCatalogItem(ticket) {
     const remove = isCppBusiness.value ? api.cppTicketCatalogDelete : api.adminTicketCatalogDelete
     await remove(ticket.project_id)
     catalogTickets.value = catalogTickets.value.filter(item => item.project_id !== ticket.project_id)
+    updateCatalogCache()
     if (editingProjectId.value === ticket.project_id) cancelRename()
     setCatalogMessage(`已从用户端移除“${ticket.display_name}”`)
   } catch (error) {
@@ -1189,6 +1138,8 @@ async function deleteUser(user) {
     await api.adminUserDelete(user.id)
     users.value = users.value.filter(item => item.id !== user.id)
     store.managementUsers = [...users.value]
+    store.adminUsers = store.adminUsers.filter(item => String(item.id) !== String(user.id))
+    store.invalidateNavigationParts(['management', 'adminUsers', 'cpp'])
     store.persistBusinessSnapshot()
     ensureSelectedUser()
     if (selectedUser.value) selectUser(selectedUser.value)
@@ -1231,38 +1182,11 @@ onBeforeUnmount(() => {
 </script>
 
 <style scoped>
-.summary-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 14px;
-}
-.invitation-card {
-  margin-bottom: 14px;
-  padding: 18px 20px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-}
-.invitation-card h2 { margin: 2px 0 4px; font-size: 18px; }
-.invitation-card p { margin: 0; color: var(--muted); font-size: 12px; }
-.invitation-value { display: flex; align-items: center; gap: 10px; }
-.invitation-value code {
-  padding: 10px 14px;
-  border: 1px solid rgba(36, 87, 214, .2);
-  border-radius: 10px;
-  color: var(--blue);
-  background: var(--soft-blue);
-  font-size: 18px;
-  font-weight: 850;
-  letter-spacing: .14em;
-}
 .summary-card { display: grid; gap: 3px; padding: 17px 19px; }
 .summary-card span, .summary-card small { color: var(--muted); font-size: 12px; }
 .summary-card strong { color: var(--blue); font-size: 29px; line-height: 1.15; }
 .summary-card.violet strong { color: var(--violet); }
 .summary-card.teal strong { color: var(--teal); }
-.summary-card.amber strong { color: #b97814; }
 .management-card { padding: 20px; }
 .management-head {
   display: flex;
@@ -1279,24 +1203,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 0 12px;
+  padding: 0 8px 0 12px;
   border: 1px solid var(--border);
   border-radius: 11px;
   background: #fff;
 }
-.admin-search svg { width: 18px; fill: none; stroke: var(--subtle); stroke-width: 1.8; }
-.admin-search input { min-width: 0; width: 100%; height: 38px; border: 0; outline: 0; font-size: 13px; }
-.admin-table { overflow-x: auto; }
-.admin-row {
-  min-width: 1240px;
-  display: grid;
-  grid-template-columns: minmax(235px, 1.2fr) 210px 90px minmax(330px, 1.45fr) 135px minmax(250px, 1fr);
-  align-items: center;
-  border-bottom: 1px solid var(--line-soft);
-}
-.admin-row > span { padding: 11px 12px; font-size: 13px; }
-.admin-row-head { color: var(--muted); background: #edf5ff; font-weight: 760; }
-.admin-row-head > span { padding-top: 9px; padding-bottom: 9px; font-size: 12px; }
+.admin-search svg { flex: 0 0 auto; width: 18px; height: 18px; fill: none; stroke: var(--subtle); stroke-width: 1.8; }
+.admin-search input { min-width: 0; width: 100%; height: 38px; padding: 0; border: 0; outline: 0; font-size: 12px; }
 .identity { display: flex; align-items: center; gap: 10px; }
 .identity > i {
   width: 34px;
@@ -1310,15 +1223,9 @@ onBeforeUnmount(() => {
   font-style: normal;
   font-weight: 800;
 }
-.identity b, .identity small, .login-meta small { display: block; }
-.identity small, .login-meta small { color: var(--subtle); font-size: 11px; }
-.inline-invitation { margin-top: 4px; display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 10px; }
-.inline-invitation code { color: var(--blue); font-size: 11px; font-weight: 800; letter-spacing: .08em; }
-.inline-invitation button { padding: 1px 4px; border: 0; color: var(--blue); background: transparent; font-size: 10px; }
-.role-cell { display: grid; align-content: center; gap: 5px; }
-.role-cell .ui-select { width: 100%; min-height: 32px; border: 1px solid var(--border); border-radius: 8px; background: #fff; font-size: 11px; }
-.role-cell small { color: var(--muted); font-size: 10px; }
-.role-chip, .status-chip {
+.identity b, .identity small { display: block; }
+.identity small { color: var(--subtle); font-size: 11px; }
+.role-chip {
   display: inline-flex;
   padding: 4px 8px;
   border-radius: 999px;
@@ -1328,34 +1235,6 @@ onBeforeUnmount(() => {
 .role-chip.admin { color: var(--blue); background: rgba(36, 87, 214, .1); }
 .role-chip.level-2 { color: var(--teal); background: rgba(15, 159, 154, .1); }
 .role-chip.super_admin { color: var(--violet); background: rgba(112, 87, 232, .12); }
-.status-chip { color: var(--teal); background: rgba(15, 159, 154, .1); }
-.status-chip.disabled { color: var(--danger); background: rgba(169, 70, 117, .09); }
-.code-cell { display: grid; align-items: center; gap: 7px; }
-.code-display, .code-buttons { display: flex; align-items: center; gap: 6px; }
-.code-display code {
-  min-width: 0;
-  padding: 5px 8px;
-  overflow-wrap: anywhere;
-  border: 1px solid rgba(36, 87, 214, .18);
-  border-radius: 7px;
-  color: var(--ink);
-  background: var(--soft-blue);
-  font-family: inherit;
-  font-size: 12px;
-  font-weight: 700;
-  letter-spacing: .02em;
-  line-height: 1.35;
-}
-.code-display small { color: var(--subtle); font-size: 11px; }
-.code-cell button {
-  min-height: 32px;
-  padding: 5px 8px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  color: var(--blue);
-  background: #fff;
-  font-size: 12px;
-}
 .code-chip {
   display: inline-flex;
   padding: 4px 8px;
@@ -1367,27 +1246,6 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .code-chip.enabled { color: var(--teal); background: rgba(15,159,154,.1); }
-.admin-actions { display: flex; justify-content: flex-end; gap: 7px; }
-.admin-actions button {
-  min-height: 32px;
-  padding: 5px 9px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  background: #fff;
-  color: var(--ink);
-  font-size: 12px;
-}
-.admin-actions button.danger { color: var(--danger); background: rgba(169, 70, 117, .06); }
-.admin-actions button.delete {
-  border-color: rgba(169, 70, 117, .28);
-  color: var(--danger);
-  background: #fff;
-}
-@media (max-width: 720px) {
-  .invitation-card { align-items: stretch; flex-direction: column; }
-  .invitation-value { justify-content: space-between; }
-}
-.current-user { color: var(--muted); }
 .management-message {
   margin-bottom: 12px;
   padding: 8px 10px;
@@ -1398,7 +1256,6 @@ onBeforeUnmount(() => {
 }
 .management-message.error { background: rgba(169, 70, 117, .08); color: var(--danger); }
 .xianyu-card { padding: 20px; }
-.xianyu-head { margin-bottom: 16px; }
 .xianyu-status {
   min-height: 28px;
   display: inline-flex;
@@ -1482,7 +1339,6 @@ onBeforeUnmount(() => {
 .xianyu-qr-state.error { color: var(--danger); background: rgba(169,70,117,.08); }
 .xianyu-qr-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; box-shadow: 0 0 8px currentColor; }
 .ticket-catalog-card { padding: 20px; }
-.catalog-head { margin-bottom: 18px; }
 .catalog-count {
   min-height: 28px;
   display: inline-flex;
@@ -1677,17 +1533,7 @@ onBeforeUnmount(() => {
 }
 .catalog-empty b { display: block; margin-bottom: 3px; color: var(--ink); font-size: 14px; }
 .catalog-empty p { color: var(--muted); }
-.code-modal { width: min(480px, 100%); }
-.code-modal-head h2 { font-size: 19px; }
-.code-summary { margin-top: 7px; color: var(--muted); font-size: 13px; }
-.code-field { display: grid; gap: 7px; margin: 15px 0 18px; }
-.code-field > span { color: var(--ink); font-size: 13px; font-weight: 760; }
-.code-field > span b { color: var(--danger); }
-.code-field input { min-height: 46px; padding: 10px 12px; }
-.code-field small { color: var(--muted); font-size: 12px; }
-.modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
 @media (max-width: 760px) {
-  .summary-grid { grid-template-columns: 1fr; }
   .management-head { align-items: stretch; flex-direction: column; }
   .admin-search { width: 100%; }
   .xianyu-account { grid-template-columns: 44px minmax(0, 1fr); }
@@ -1723,25 +1569,12 @@ onBeforeUnmount(() => {
   box-shadow: 0 12px 32px rgba(33, 68, 135, .06);
 }
 
-.manager-directory-head {
-  min-height: 78px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 15px 17px;
+.manager-list { padding: 0; }
+.manager-list-toolbar {
+  padding: 12px 20px;
   border-bottom: 1px solid var(--line-soft);
 }
-
-.manager-directory-head h2 {
-  margin: 0;
-  font-size: 18px;
-  line-height: 1.35;
-}
-
-.manager-directory-head .eyebrow { margin-bottom: 4px; }
-.manager-tools { display: flex; align-items: center; justify-content: flex-end; gap: 9px; }
-.manager-tools .admin-search { width: min(285px, 29vw); }
+.manager-list-toolbar .admin-search { width: 100%; min-width: 0; }
 .add-agent-button { min-width: 104px; min-height: 40px; }
 .add-agent-button svg { width: 16px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-width: 1.9; }
 
@@ -1856,48 +1689,27 @@ onBeforeUnmount(() => {
   color: var(--muted);
   background: #fff;
 }
-.detail-icon-button:hover { color: var(--blue); background: var(--soft-blue); }
+.detail-icon-button:hover:where(:not(:disabled)) { color: var(--blue); background: var(--soft-blue); }
 .detail-icon-button svg { width: 17px; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
-.detail-text-button,
-.detail-toggle-code {
-  min-height: 36px;
-  padding: 5px 7px;
-  border: 0;
-  color: var(--blue);
-  background: transparent;
-  font-size: 12px;
-  font-weight: 750;
-}
-.detail-toggle-code { margin-top: 7px; padding-inline: 0; color: var(--muted); }
 .detail-readonly { margin: 9px 0 0; color: var(--muted); font-size: 12px; }
 .detail-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .detail-actions .btn { min-height: 36px; font-size: 12px; }
 .detail-actions .detail-delete { grid-column: 1 / -1; }
 .detail-footer-note { margin: 0; padding: 10px 16px; color: var(--muted); background: #fafcff; font-size: 12px; text-align: center; }
 
-.role-modal { width: min(440px, 100%); }
-.compact-modal-head h2 { margin: 0; font-size: 19px; }
-.compact-modal-head > div > p:last-child { margin: 5px 0 0; color: var(--muted); font-size: 13px; line-height: 1.55; }
 .invite-agent-code { display: grid; gap: 6px; margin-top: 17px; padding: 14px; border: 1px solid rgba(36, 87, 214, .16); border-radius: 12px; background: var(--soft-blue); }
 .invite-agent-code small { color: var(--muted); font-size: 12px; }
 .invite-agent-code code { color: var(--blue); font-family: inherit; font-size: 24px; font-weight: 850; letter-spacing: .12em; }
 .invite-agent-steps { display: grid; gap: 7px; margin: 15px 0 0; padding-left: 21px; color: var(--muted); font-size: 13px; line-height: 1.55; }
-.role-modal-field { display: grid; gap: 7px; margin-top: 18px; }
-.role-modal-field > span { color: var(--ink); font-size: 13px; font-weight: 750; }
-.role-modal-field .ui-select { width: 100%; min-height: 43px; border: 1px solid var(--border); border-radius: 9px; color: var(--ink); background: #fff; font-size: 13px; }
 
 @media (max-width: 1180px) {
   .directory-layout { grid-template-columns: minmax(0, 1fr) 300px; }
   .manager-row { grid-template-columns: minmax(150px, 1fr) minmax(86px, .55fr) 70px minmax(130px, .8fr) 16px; gap: 8px; padding-inline: 13px; }
-  .manager-tools .admin-search { width: 230px; }
 }
 
 @media (max-width: 980px) {
   .ledger-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .directory-layout { grid-template-columns: minmax(0, 1fr) 300px; }
-  .manager-directory-head { align-items: stretch; flex-direction: column; }
-  .manager-tools { justify-content: stretch; }
-  .manager-tools .admin-search { width: auto; flex: 1; }
   .manager-row { grid-template-columns: minmax(145px, 1fr) 90px minmax(125px, .8fr) 16px; }
   .manager-row > :nth-child(3) { display: none; }
 }
@@ -1906,8 +1718,7 @@ onBeforeUnmount(() => {
   .ledger-list { grid-template-columns: 1fr; }
   .directory-layout { grid-template-columns: 1fr; }
   .manager-detail { position: static; }
-  .manager-tools { flex-direction: column; }
-  .manager-tools .admin-search,
+  .manager-list-toolbar { padding-inline: 16px; }
   .add-agent-button { width: 100%; }
   .manager-row { grid-template-columns: minmax(0, 1fr) 92px 16px; min-height: 72px; }
   .manager-row > :nth-child(2),
@@ -1925,7 +1736,6 @@ onBeforeUnmount(() => {
   .detail-code-line { align-items: stretch; flex-wrap: wrap; }
   .detail-code-line > code,
   .detail-code-line > span { flex-basis: calc(100% - 51px); }
-  .detail-text-button { width: 100%; border: 1px solid var(--border); border-radius: 9px; }
 }
 </style>
 
@@ -1945,14 +1755,8 @@ onBeforeUnmount(() => {
   outline-offset: 2px;
 }
 
-.management-title {
-  align-items: flex-end;
-  margin-bottom: 12px;
-}
 
-.management-title .eyebrow,
-.management-head .eyebrow,
-.invitation-copy .eyebrow {
+.management-head .eyebrow {
   margin: 0 0 5px;
   color: var(--blue);
   font-size: 12px;
@@ -1961,72 +1765,20 @@ onBeforeUnmount(() => {
   text-transform: uppercase;
 }
 
-.management-title h1 {
-  margin: 0;
-  font-size: clamp(25px, 2.2vw, 32px);
-  line-height: 1.2;
-  letter-spacing: -.02em;
-}
 
-.management-title > div > p:last-child {
-  margin: 7px 0 0;
-  color: var(--muted);
-  font-size: 13px;
-  line-height: 1.65;
-}
 
-.title-line {
-  display: flex;
-  align-items: center;
-  gap: 11px;
-  flex-wrap: wrap;
-}
 
-.freshness {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 26px;
-  padding: 3px 9px;
-  border: 1px solid rgba(15, 159, 154, .18);
-  border-radius: 999px;
-  color: var(--teal);
-  background: rgba(15, 159, 154, .07);
-  font-size: 12px;
-  font-weight: 700;
-}
 
-.freshness i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: currentColor;
-}
 
-.freshness.pending {
-  color: var(--blue);
-  background: var(--soft-blue);
-}
 
-.management-title > .btn {
-  min-height: 40px;
-  padding-inline: 14px;
-  font-size: 13px;
-}
 
-.management-title-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 10px;
-}
 
 .perspective-switcher {
-  min-height: 52px;
+  min-height: 44px;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 4px 5px 4px 11px;
+  padding: 3px;
   border: 1px solid rgba(36, 87, 214, .14);
   border-radius: 12px;
   background: rgba(255, 255, 255, .84);
@@ -2044,13 +1796,13 @@ onBeforeUnmount(() => {
   display: flex;
   align-items: center;
   gap: 3px;
-  padding: 3px;
+  padding: 0;
   border-radius: 9px;
   background: var(--soft-blue);
 }
 
 .perspective-switcher button {
-  min-height: 44px;
+  min-height: 36px;
   padding: 0 10px;
   border: 0;
   border-radius: 7px;
@@ -2070,114 +1822,17 @@ onBeforeUnmount(() => {
   box-shadow: 0 4px 12px rgba(36, 87, 214, .12);
 }
 
-.management-title-actions > .refresh-button {
-  min-height: 44px;
-  padding-inline: 14px;
-  font-size: 13px;
-}
 
-.management-title-actions > .refresh-button svg {
-  width: 16px;
-  margin-right: 6px;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.8;
-  vertical-align: -3px;
-}
 
-.management-title > .btn svg {
-  width: 16px;
-  margin-right: 6px;
-  fill: none;
-  stroke: currentColor;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  stroke-width: 1.8;
-  vertical-align: -3px;
-}
 
 .spinning { animation: management-spin .8s linear infinite; }
 
 @keyframes management-spin { to { transform: rotate(360deg); } }
 
-.management-overview {
-  display: grid;
-  grid-template-columns: minmax(0, 1.3fr) minmax(330px, .7fr);
-  gap: 14px;
-  margin-bottom: 14px;
-}
-
-.management-overview > .card,
 .management-workspace > .card,
 .management-main > .card {
   margin: 0;
 }
-
-.invitation-card {
-  min-height: 126px;
-  margin: 0;
-  padding: 17px 20px;
-  overflow: hidden;
-  border-color: rgba(36, 87, 214, .12);
-  background:
-    radial-gradient(circle at 84% 14%, rgba(112, 87, 232, .11), transparent 30%),
-    linear-gradient(135deg, #fff 0%, #f3f7ff 100%);
-  box-shadow: 0 13px 35px rgba(33, 68, 135, .07);
-}
-
-.invitation-copy { min-width: 0; }
-.invitation-card h2 { margin: 0 0 4px; font-size: 18px; line-height: 1.3; }
-.invitation-card p { max-width: 480px; font-size: 12px; line-height: 1.5; }
-.invitation-value {
-  min-width: 190px;
-  flex: 0 0 auto;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 5px;
-  padding-left: 18px;
-  border-left: 1px solid rgba(36, 87, 214, .14);
-  text-align: right;
-}
-.invitation-value small { color: var(--muted); font-size: 12px; font-weight: 700; }
-.invitation-value code {
-  padding: 0;
-  border: 0;
-  color: var(--blue);
-  background: transparent;
-  font-family: inherit;
-  font-size: clamp(22px, 2vw, 27px);
-  line-height: 1.15;
-  letter-spacing: .1em;
-}
-.invitation-value .btn { min-height: 34px; padding-inline: 11px; font-size: 12px; }
-
-.xianyu-quick-card {
-  min-height: 126px;
-  display: grid;
-  grid-template-columns: 44px minmax(0, 1fr) auto;
-  align-content: center;
-  align-items: center;
-  gap: 10px 12px;
-  padding: 17px 18px;
-  border-color: rgba(36, 87, 214, .12);
-  box-shadow: 0 13px 35px rgba(33, 68, 135, .07);
-}
-
-.xianyu-quick-card > .btn {
-  grid-column: auto;
-  min-height: 36px;
-  font-size: 12px;
-}
-
-.xianyu-quick-card > .xianyu-logo { width: 44px; height: 44px; border-radius: 13px; }
-.xianyu-quick-card > .xianyu-logo svg { width: 23px; }
-
-.xianyu-quick-copy { min-width: 0; display: grid; gap: 3px; }
-.xianyu-quick-copy small { color: var(--muted); font-size: 12px; }
-.xianyu-quick-copy strong { overflow: hidden; font-size: 15px; text-overflow: ellipsis; white-space: nowrap; }
-.xianyu-quick-copy span { color: var(--subtle); font-size: 12px; line-height: 1.45; }
 
 .management-workspace {
   display: grid;
@@ -2261,7 +1916,6 @@ onBeforeUnmount(() => {
 .management-main { min-width: 0; display: grid; gap: 14px; }
 .management-main > .management-message { margin: 0; }
 
-.summary-grid { gap: 10px; }
 .summary-card {
   min-width: 0;
   min-height: 115px;
@@ -2278,7 +1932,6 @@ onBeforeUnmount(() => {
 .summary-card strong { font-size: 28px; line-height: 1.1; letter-spacing: -.025em; }
 
 .management-card,
-.authorization-card,
 .xianyu-card,
 .ticket-catalog-card {
   min-width: 0;
@@ -2298,73 +1951,19 @@ onBeforeUnmount(() => {
 .management-head h2 { margin: 0; font-size: 18px; line-height: 1.35; }
 .management-head p { margin: 5px 0 0; font-size: 13px; line-height: 1.55; }
 .admin-search { flex: 0 1 300px; min-width: 210px; }
-.admin-search input { min-width: 0; font-size: 13px; }
+.admin-search input { min-width: 0; font-size: 12px; }
 
-.admin-table { overflow: visible; }
-.admin-row {
-  min-width: 0;
-  grid-template-columns: minmax(190px, 1.2fr) minmax(180px, .95fr) 82px minmax(115px, .72fr) minmax(190px, 1fr);
-  min-height: 78px;
-}
-.admin-row:last-child { border-bottom: 0; }
-.admin-row > span { min-width: 0; padding: 13px 10px; font-size: 13px; }
-.admin-row > span:first-child { padding-left: 20px; }
-.admin-row > span:last-child { padding-right: 20px; }
-.admin-row-head { min-height: 40px; }
-.admin-row-head > span { font-size: 12px; }
 .identity { min-width: 0; }
 .identity > span { min-width: 0; }
 .identity b,
 .identity small { overflow-wrap: anywhere; }
 .identity b { font-size: 13px; line-height: 1.45; }
-.identity small,
-.login-meta small { font-size: 12px; line-height: 1.45; }
-.inline-invitation { margin-top: 5px; flex-wrap: wrap; font-size: 12px; }
-.inline-invitation code { font-size: 12px; }
-.inline-invitation button { min-height: 26px; padding: 2px 5px; font-size: 12px; }
-.role-cell .ui-select { min-height: 36px; font-size: 12px; }
-.role-cell small { font-size: 12px; }
+.identity small { font-size: 12px; line-height: 1.45; }
 .role-chip,
-.status-chip,
 .code-chip,
-.xianyu-status { font-size: 12px; }
-.login-meta { font-size: 12px; line-height: 1.55; }
-.admin-actions { flex-wrap: wrap; }
-.admin-actions button { min-height: 34px; font-size: 12px; }
-.current-user {
-  color: var(--muted);
-  font-size: 12px;
-  font-weight: 700;
-  white-space: nowrap;
-}
+.xianyu-status { font-size: 12px; font-weight: var(--font-medium); }
 
-.authorization-list { display: grid; }
-.authorization-row {
-  min-width: 0;
-  min-height: 92px;
-  display: grid;
-  grid-template-columns: minmax(190px, .9fr) minmax(290px, 1.5fr) minmax(130px, .65fr);
-  align-items: center;
-  gap: 16px;
-  padding: 15px 20px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.authorization-row:last-child { border-bottom: 0; }
-.code-cell { min-width: 0; }
-.code-display { min-width: 0; flex-wrap: wrap; }
-.code-display code { max-width: 100%; padding: 7px 9px; font-size: 13px; }
-.code-display small { font-size: 12px; }
-.code-buttons { flex-wrap: wrap; }
-.code-cell button { min-height: 34px; font-size: 12px; }
-.authorization-login { min-width: 0; display: grid; gap: 2px; text-align: right; }
-.authorization-login small,
-.authorization-login span { color: var(--muted); font-size: 12px; }
-.authorization-login b { font-size: 13px; }
 
-.xianyu-head { min-height: 72px; padding-block: 12px; }
-.xianyu-head .eyebrow { margin-bottom: 2px; font-size: 11px; }
-.xianyu-head h2 { display: inline; font-size: 17px; }
-.xianyu-head > div > p:last-child { display: inline; margin-left: 9px; font-size: 12px; }
 .xianyu-directory-summary {
   min-width: 104px;
   display: inline-flex;
@@ -2382,7 +1981,8 @@ onBeforeUnmount(() => {
 .xianyu-directory { display: grid; gap: 0; padding: 0; }
 .xianyu-account {
   min-height: 68px;
-  grid-template-columns: 36px minmax(180px, 1fr) minmax(205px, .72fr) auto;
+  /* 操作列统一预留宽度，避免只有本人行有按钮时验证信息错位。 */
+  grid-template-columns: 36px minmax(0, 1fr) minmax(205px, .72fr) 184px;
   gap: 12px;
   padding: 10px 16px;
   border: 0;
@@ -2411,7 +2011,6 @@ onBeforeUnmount(() => {
 .ticket-catalog-card > .catalog-message,
 .ticket-catalog-card > .catalog-list,
 .ticket-catalog-card > .catalog-empty { margin-inline: 20px; }
-.catalog-head { margin: 0 0 18px; }
 .catalog-count { font-size: 12px; }
 .catalog-workflow { gap: 12px; }
 .catalog-step { padding: 16px; }
@@ -2441,52 +2040,25 @@ onBeforeUnmount(() => {
 .management-message { font-size: 13px; line-height: 1.5; }
 .empty { margin: 0; padding: 24px 20px; color: var(--muted); font-size: 13px; text-align: center; }
 
-.code-modal,
-.role-modal { border-radius: 18px; }
-.code-modal { width: min(430px, 100%); }
-.code-modal-head h2 { font-size: 18px; }
-.code-summary,
-.code-field span,
-.code-field small,
 .xianyu-qr-state { font-size: 13px; }
-.code-field input { min-height: 42px; font-size: 14px; }
 
 @media (max-width: 1180px) {
-  .management-overview { grid-template-columns: 1fr 330px; }
   .management-workspace { grid-template-columns: 210px minmax(0, 1fr); }
-  .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .admin-row { grid-template-columns: minmax(170px, 1.1fr) minmax(160px, .9fr) 76px minmax(105px, .65fr) minmax(125px, .7fr); }
-  .admin-actions { justify-content: flex-start; }
 }
 
 @media (max-width: 920px) {
-  .management-overview { grid-template-columns: 1fr; }
-  .invitation-card,
-  .xianyu-quick-card { min-height: auto; }
   .management-workspace { grid-template-columns: 1fr; }
   .management-ledger { position: static; }
   .ledger-list { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .ledger-list button { min-height: 76px; grid-template-columns: 32px minmax(0, 1fr); }
   .ledger-icon { width: 32px; height: 32px; }
   .ledger-arrow { display: none; }
-  .admin-table { overflow-x: auto; }
-  .admin-row { min-width: 850px; }
 }
 
 @media (max-width: 720px) {
-  .management-title { align-items: stretch; gap: 12px; }
-  .management-title > .btn { align-self: flex-start; }
-  .management-title-actions { align-items: stretch; flex-direction: column; }
   .perspective-switcher { min-height: 52px; justify-content: space-between; }
   .perspective-switcher > div { flex: 1; }
   .perspective-switcher button { min-height: 44px; flex: 1; }
-  .management-title-actions > .refresh-button { min-height: 44px; align-self: flex-start; }
-  .management-overview { gap: 10px; margin-bottom: 10px; }
-  .invitation-card { align-items: stretch; gap: 16px; padding: 19px; }
-  .invitation-value { min-width: 0; align-items: stretch; padding: 14px 0 0; border-top: 1px solid rgba(36, 87, 214, .14); border-left: 0; text-align: left; }
-  .invitation-value code { font-size: 24px; }
-  .xianyu-quick-card { grid-template-columns: 48px minmax(0, 1fr); padding: 18px; }
-  .xianyu-quick-card > .btn { grid-column: 1 / -1; width: 100%; }
   .management-workspace,
   .management-main { gap: 10px; }
   .management-ledger { padding: 8px; }
@@ -2494,35 +2066,10 @@ onBeforeUnmount(() => {
   .ledger-list { grid-template-columns: 1fr; }
   .ledger-list button { min-height: 64px; }
   .ledger-copy small { white-space: normal; }
-  .summary-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
   .summary-card { min-height: 100px; padding: 14px; }
   .summary-card strong { font-size: 24px; }
   .management-head { min-height: auto; align-items: stretch; flex-direction: column; gap: 13px; padding: 16px; }
   .admin-search { width: 100%; min-width: 0; flex-basis: auto; }
-  .admin-table { display: grid; gap: 10px; padding: 12px; overflow: visible; }
-  .admin-row-head { display: none; }
-  .admin-row {
-    min-width: 0;
-    min-height: 0;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
-    padding: 14px;
-    border: 1px solid var(--line-soft);
-    border-radius: 13px;
-    background: #fff;
-  }
-  .admin-row > span,
-  .admin-row > span:first-child,
-  .admin-row > span:last-child { padding: 0; }
-  .admin-row > .identity { grid-column: 1 / -1; padding-bottom: 11px; border-bottom: 1px solid var(--line-soft); }
-  .admin-row > .role-cell { grid-column: 1 / -1; }
-  .admin-row > .login-meta { text-align: right; }
-  .admin-row > .admin-actions { grid-column: 1 / -1; padding-top: 2px; }
-  .authorization-list { padding: 12px; gap: 10px; }
-  .authorization-row { grid-template-columns: 1fr; gap: 13px; padding: 14px; border: 1px solid var(--line-soft); border-radius: 13px; }
-  .authorization-login { text-align: left; }
-  .xianyu-head { min-height: auto; gap: 10px; padding: 13px 14px; }
-  .xianyu-head > div > p:last-child { display: block; margin: 3px 0 0; }
   .xianyu-directory-summary { align-self: flex-start; }
   .xianyu-directory { padding: 0; }
   .xianyu-account { min-height: 0; grid-template-columns: 36px minmax(0, 1fr); gap: 8px 11px; padding: 12px 14px; align-items: start; }
@@ -2539,22 +2086,15 @@ onBeforeUnmount(() => {
   .catalog-display-line { grid-template-columns: 1fr; }
   .catalog-row { align-items: stretch; flex-direction: column; gap: 12px; }
   .catalog-actions { justify-content: flex-start; }
-  .management-title > .btn,
-  .invitation-value .btn,
-  .xianyu-quick-card > .btn,
-  .admin-actions button,
-  .code-cell button,
   .xianyu-actions .btn,
-  .catalog-query,
-  .catalog-add,
-  .catalog-actions .btn,
-  .modal-actions .btn { min-height: 44px; }
+.catalog-query,
+.catalog-add,
+.catalog-actions .btn { min-height: 44px; }
   .xianyu-qr-box { width: min(250px, 100%); height: auto; aspect-ratio: 1; }
   .xianyu-qr-box img { width: 90%; height: auto; }
 }
 
 @media (max-width: 420px) {
-  .summary-grid { grid-template-columns: 1fr; }
   .ledger-list { gap: 4px; }
   .ledger-list button { min-height: 60px; padding: 8px; }
   .ledger-icon { display: none; }
@@ -2637,6 +2177,9 @@ onBeforeUnmount(() => {
 .code-icon-button.save { color: #fff; border-color: transparent; background: linear-gradient(135deg, var(--blue), var(--violet)); }
 .code-icon-button.danger { color: var(--danger); border-color: rgba(169, 70, 117, .2); background: rgba(169, 70, 117, .06); }
 .code-icon-button.enable { color: var(--teal); border-color: rgba(15, 159, 154, .2); background: rgba(15, 159, 154, .07); }
+.code-icon-button.save:hover:not(:disabled) { box-shadow: 0 4px 12px rgba(36, 87, 214, .2); }
+.code-icon-button.danger:hover:not(:disabled) { border-color: rgba(169, 70, 117, .4); background: rgba(169, 70, 117, .13); }
+.code-icon-button.enable:hover:not(:disabled) { border-color: rgba(15, 159, 154, .4); background: rgba(15, 159, 154, .14); }
 .code-icon-button:disabled { opacity: .42; }
 .inline-role-save { min-height: 36px; font-size: 12px; }
 .inline-field-error { margin: 7px 0 0; color: var(--danger); font-size: 12px; line-height: 1.45; }
@@ -2657,4 +2200,5 @@ onBeforeUnmount(() => {
   .spinning { animation-duration: 1.5s; }
   .management-toast { animation: none; }
 }
+.admin-search input::placeholder { font-size: 12px; }
 </style>

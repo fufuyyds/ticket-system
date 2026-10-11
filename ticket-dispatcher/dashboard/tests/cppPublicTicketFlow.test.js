@@ -126,7 +126,7 @@ test('CPP 提交摘要与 B 站一样展示日期票价数量和完整购票人'
 test('CPP 购买人标题显示限购并与 B 站用户端对齐字体层级', () => {
   assert.match(component, /<span>限购 \{\{ buyerLimit \}\} 张<\/span>/)
   assert.doesNotMatch(component, /<span>最多 \{\{ buyerLimit \}\} 张<\/span>/)
-  assert.match(css, /\.public-page\{[^}]*font-family:Inter,ui-sans-serif,system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif[^}]*font-size:15px[^}]*line-height:1\.48/)
+  assert.match(css, /\.public-page\{[^}]*font-family:\s*var\(--font-ui\)[^}]*font-size:15px[^}]*line-height:1\.48/)
   assert.match(css, /h3\{font-size:16px;line-height:1\.25\}/)
   assert.match(css, /h4\{font-size:14px;line-height:1\.3\}/)
   assert.match(css, /\.section-title span\{[^}]*font-size:12px[^}]*font-weight:760/)

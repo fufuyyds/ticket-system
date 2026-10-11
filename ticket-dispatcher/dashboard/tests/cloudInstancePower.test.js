@@ -10,7 +10,7 @@ const consoleSource = readFileSync(
 )
 test('实例中心最多加载一千条抢票申请', () => {
   assert.match(apiSource, /adminPublicTasks: \(limit = 1000\)/)
-  assert.match(consoleSource, /store\.refreshPublicTasks\(\{ force: silent \}\)/)
+  assert.match(consoleSource, /store\.refreshPublicTasks\(\{ force: Boolean\(options\.force \|\| silent\) \}\)/)
   assert.match(schedulerSource, /api\.adminPublicTasks\(1000\)/)
 })
 

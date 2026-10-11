@@ -43,6 +43,18 @@ def _application(index: int) -> dict:
     }
 
 
+def test_follow_targets_preserve_owner_isolation_and_upsert():
+    store = PostgresStore()
+    store.save_follow_target(7, "202", "目标账号")
+    store.save_follow_target(7, "202", "新昵称")
+    store.save_follow_target(8, "202", "其他代理")
+    assert store.list_follow_targets(7) == [{"uid": "202", "username": "新昵称"}]
+    assert store.count_table("bilibili_follow_targets") == 2
+    store.delete_follow_target(7, "202")
+    assert store.list_follow_targets(7) == []
+    assert store.list_follow_targets(8) == [{"uid": "202", "username": "其他代理"}]
+
+
 def test_500_application_writes_do_not_queue_behind_a_process_lock():
     store = PostgresStore()
 

@@ -43,7 +43,6 @@ from ..api import (
     _request_admin,
     _visible_owner_ids_for,
     admin_public_tasks,
-    current_store,
     register_api_router,
 )
 from ..config import load_accounts
@@ -1414,10 +1413,6 @@ def _visible_success_xianyu_owners(
         if _ORDER_ID_RE.fullmatch(order_id):
             allowed[order_id] = owner_admin_id
     return allowed
-
-
-def _visible_success_xianyu_ids(user: dict) -> set[str]:
-    return set(_visible_success_xianyu_owners(user))
 
 
 def _login_headers() -> dict[str, str]:

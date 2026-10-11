@@ -10,7 +10,6 @@ from collections.abc import Callable
 from typing import Any
 
 from src.cloud import (
-    AliyunApiError,
     AliyunEcsClient,
     AliyunConfig,
     allow_redis_from_ip,

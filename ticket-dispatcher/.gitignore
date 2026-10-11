@@ -16,6 +16,8 @@ config/*.db-shm
 config/*.db-wal
 config/*.db-journal
 config/*.key
+config/cloud_servers.json
+config/cloud_servers.json.lock
 config/scheduler.db
 config/admin_auth.db
 config/admin_auth.db-shm
@@ -48,3 +50,6 @@ config/scheduler.db-shm
 config/scheduler.db-wal
 bili_config.json
 bili_login.png
+
+# 扩展发布图标属于源码，覆盖仓库根目录的截图忽略规则。
+!browser-extension/edge/icons/*.png

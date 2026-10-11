@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 from fastapi.responses import HTMLResponse
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from src import api as api_mod
@@ -80,3 +81,19 @@ def test_global_api_middleware_applies_level_one_perspective(monkeypatch):
     assert seen == [("super_admin", "level_one")]
     assert response.status_code == 403
     assert response.json() == {"detail": "全局运行参数仅超级管理员可以查看"}
+
+
+def test_spa_fallback_serves_known_routes_and_rejects_unknown_endpoints(monkeypatch, tmp_path):
+    """按照生产启动顺序挂载兜底，防止不存在的接口被误认为正常网页。"""
+    (tmp_path / 'index.html').write_text('<html>dashboard</html>', encoding='utf-8')
+    monkeypatch.setattr(api_mod, 'DASHBOARD_ADMIN_DIST', str(tmp_path))
+    monkeypatch.setattr(api_mod, '_dashboard_routes_installed', False)
+    application = FastAPI()
+    api_mod._install_dashboard_routes(application)
+    client = TestClient(application)
+    for path in ['/', '/accounts', '/ticket-fufu/', '/ticket-fufu/accounts', '/ticket-fufu/management']:
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers['cache-control'] == 'no-store'
+    for path in ['/nonexistent/download', '/unknown-api/exchange', '/assets/missing.js']:
+        assert client.get(path).status_code == 404, path

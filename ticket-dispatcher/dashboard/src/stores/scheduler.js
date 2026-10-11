@@ -5,6 +5,8 @@ import { createNavigationDataCoordinator } from '../navigationDataCoordinator'
 import { clearBusinessSnapshot, loadBusinessSnapshot, saveBusinessSnapshot } from '../businessSnapshotCache'
 import { mergeAccountSummaryDetails } from '../accountSnapshot'
 import { applyAuditSnapshot, auditSnapshotSignature } from '../auditSnapshot'
+import { trackDataSync, summarizeDataSync, snapshotDataSync, restoreDataSync } from '../dataSync.js'
+import { cppPageDataPolicy, isPageDataFresh } from '../pageDataPolicy.js'
 
 const coreRefreshCoordinators = new WeakMap()
 const publicTaskRequests = new WeakMap()
@@ -76,6 +78,7 @@ function navigationCoordinator(store) {
       loadDirectParts: parts => store._loadDirectNavigationPartsNow(parts),
       refreshParts: parts => store._refreshNavigationPartsNow(parts),
       refreshDirectParts: parts => store._refreshDirectNavigationPartsNow(parts),
+      getState: part => store.dataSync[part],
     })
     navigationCoordinators.set(store, coordinator)
   }
@@ -84,6 +87,7 @@ function navigationCoordinator(store) {
 
 export const useSchedulerStore = defineStore('scheduler', {
   state: () => ({
+    dataSync: {},
     workers: {},
     accounts: {},
     metrics: {},
@@ -148,11 +152,27 @@ export const useSchedulerStore = defineStore('scheduler', {
     cppError: null,
     cppStarted: false,
     cppRefreshTimer: null,
+    cppNavigationRoute: 'console',
+    cppTicketCatalog: [],
   }),
 
   actions: {
+    pageSyncState(parts, optionalParts = []) {
+      const relevant = optionalParts.filter(part => this.dataSync[part]?.pending || this.dataSync[part]?.error)
+      const primary = summarizeDataSync(this.dataSync, parts)
+      const extra = summarizeDataSync(this.dataSync, relevant)
+      return { ...primary, pending: primary.pending || extra.pending, error: primary.error || extra.error }
+    },
+
+    trackPageSync(parts, request) {
+      const states = this.dataSync
+      return trackDataSync(states, parts, request).finally(() => {
+        if (this.dataSync === states) this.persistBusinessSnapshot()
+      })
+    },
+
     async start({ superAdmin = false, teamAccess = superAdmin, wsTicket = '', routeName = 'console' } = {}) {
-      if (this.started) return this.warmNavigation({ superAdmin, teamAccess, routeName })
+      if (this.started) return this.warmNavigation({ superAdmin, teamAccess, routeName }).catch(() => {})
       this.started = true
       this.connectionState = 'connecting'
       coreRefreshCoordinator(this).start()
@@ -165,12 +185,12 @@ export const useSchedulerStore = defineStore('scheduler', {
         },
         { initialTicket: wsTicket, shouldReconnect: () => this.started },
       )
-      const preload = this.warmNavigation({ superAdmin, teamAccess, routeName })
+      const preload = this.warmNavigation({ superAdmin, teamAccess, routeName }).catch(() => {})
       preload.finally(() => {
         if (!this.started || this.refreshTimer) return
         this.refreshTimer = setInterval(() => {
           if (document.hidden) return
-          this.refreshActiveNavigation()
+          this.refreshActiveNavigation().catch(() => {})
         }, CORE_REFRESH_FALLBACK_MS)
       })
       return preload
@@ -182,6 +202,9 @@ export const useSchedulerStore = defineStore('scheduler', {
       this.started = false
       this.cppStarted = false
       coreRefreshCoordinator(this).stop()
+      for (const requests of [publicTaskRequests, accountDetailsRequests, auditRequests, settingsRequests, adminUserRequests, ticketCatalogRequests, cppRequests]) {
+        requests.delete(this)
+      }
       if (this.refreshTimer) clearInterval(this.refreshTimer)
       this.refreshTimer = null
       if (this.cppRefreshTimer) clearInterval(this.cppRefreshTimer)
@@ -195,6 +218,7 @@ export const useSchedulerStore = defineStore('scheduler', {
       this.coreAppliedSeq = coreBarrier
       const auditBarrier = ++this.auditRequestSeq
       this.auditAppliedSeq = auditBarrier
+      this.dataSync = preserveCpp && this.dataSync.cpp ? { cpp: this.dataSync.cpp } : {}
       this.workers = {}
       this.accounts = {}
       this.metrics = {}
@@ -242,6 +266,7 @@ export const useSchedulerStore = defineStore('scheduler', {
         this.cppLoaded = false
         this.cppUpdatedAt = 0
         this.cppError = null
+        this.cppTicketCatalog = []
       }
     },
 
@@ -299,12 +324,23 @@ export const useSchedulerStore = defineStore('scheduler', {
       this.ticketCatalog = Array.isArray(management.ticketCatalog) ? management.ticketCatalog : this.ticketCatalog
       this.ticketCatalogLoaded = Boolean(management.ticketCatalogLoaded || this.ticketCatalogLoaded)
       const cpp = snapshot.cpp || {}
+      this.cppTicketCatalog = Array.isArray(cpp.catalog) ? cpp.catalog : []
       if (cpp.loaded && cpp.snapshot) {
         this.cppSnapshot = normalizeCppSnapshot(cpp.snapshot)
         this.cppLoaded = true
         this.cppUpdatedAt = Number(cpp.updatedAt || 0)
         this.cppError = null
       }
+      // 旧版本缓存缺少请求记录，只能标记为上次数据，不能直接显示同步成功。
+      const legacySync = {
+        ...(accounts.detailsLoaded ? { accountDetails: { hasData: true, updatedAt: accounts.updatedAt } } : {}),
+        ...(accounts.publicTasksLoaded ? { instances: { hasData: true } } : {}),
+        ...(audit.loaded ? { audit: { hasData: true } } : {}),
+        ...(revenue.loaded ? { revenue: { hasData: true, updatedAt: revenue.updatedAt } } : {}),
+        ...(management.loaded ? { management: { hasData: true, updatedAt: management.updatedAt } } : {}),
+        ...(cpp.loaded ? { cpp: { hasData: true, updatedAt: cpp.updatedAt } } : {}),
+      }
+      this.dataSync = { ...this.dataSync, ...restoreDataSync(snapshot.sync || legacySync) }
       return true
     },
 
@@ -312,6 +348,7 @@ export const useSchedulerStore = defineStore('scheduler', {
       if (!this.businessSnapshotOwnerId) return false
       if (this.accountsLoaded || this.coreLoaded) this.managementAccountCounts = accountCountsByOwner(this.accounts)
       return saveBusinessSnapshot(this.businessSnapshotOwnerId, {
+        sync: snapshotDataSync(this.dataSync),
         accounts: {
           loaded: this.accountsLoaded || this.coreLoaded,
           detailsLoaded: this.accountDetailsLoaded,
@@ -347,42 +384,49 @@ export const useSchedulerStore = defineStore('scheduler', {
           loaded: this.cppLoaded,
           snapshot: this.cppSnapshot,
           updatedAt: this.cppUpdatedAt,
+          catalog: this.cppTicketCatalog,
         },
       })
     },
 
     startCpp() {
-      if (this.cppStarted) return this.refreshCpp({ force: false })
+      if (this.cppStarted) return this.refreshActiveNavigation().catch(() => this.cppSnapshot)
       this.cppStarted = true
-      const preload = this.refreshCpp({ force: !this.cppLoaded }).catch(() => this.cppSnapshot)
+      const preload = this.refreshActiveNavigation().catch(() => this.cppSnapshot)
       preload.finally(() => {
         if (!this.cppStarted || this.cppRefreshTimer) return
         this.cppRefreshTimer = setInterval(() => {
           if (document.hidden) return
-          this.refreshCpp({ force: true, silent: true }).catch(() => {})
+          this.refreshActiveNavigation().catch(() => {})
         }, CPP_REFRESH_FALLBACK_MS)
       })
       return preload
     },
 
     refreshCpp({ force = true } = {}) {
-      if (!force && this.cppLoaded) return Promise.resolve(this.cppSnapshot)
+      if (!force && this.cppLoaded && isPageDataFresh(this.dataSync.cpp, cppPageDataPolicy(this.cppNavigationRoute))) {
+        return Promise.resolve(this.cppSnapshot)
+      }
       return coalescedRequest(cppRequests, this, async () => {
+        const scope = this.dataSync
         try {
-          const [payload, owners] = await Promise.all([
+          const [payload, owners] = await this.trackPageSync(['cpp', 'cppCatalog'], () => Promise.all([
             api.cppBootstrap(),
-            api.adminUsers().catch(() => []),
-          ])
+            this.refreshAdminUsers({ force: false }).catch(() => this.adminUsers),
+          ]))
+          if (this.dataSync !== scope) return this.cppSnapshot
           this.cppSnapshot = normalizeCppSnapshot({
             ...payload,
             owners: Array.isArray(owners) ? owners : [],
           })
           this.cppLoaded = true
+          this.cppTicketCatalog = [...this.cppSnapshot.catalog]
           this.cppUpdatedAt = Date.now()
           this.cppError = null
           this.persistBusinessSnapshot()
           return this.cppSnapshot
         } catch (error) {
+          if (this.dataSync !== scope) return this.cppSnapshot
           this.cppError = error.message || String(error)
           if (!this.cppLoaded) this.cppLoaded = true
           throw error
@@ -398,8 +442,21 @@ export const useSchedulerStore = defineStore('scheduler', {
       return result
     },
 
-    ensureNavigationParts(parts) {
-      return navigationCoordinator(this).ensure(parts)
+    ensureNavigationParts(parts, options = {}) {
+      return navigationCoordinator(this).ensure(parts, options)
+    },
+
+    invalidateNavigationParts(parts) {
+      for (const part of parts) {
+        if (this.dataSync[part]) {
+          this.dataSync[part].cached = true
+          this.dataSync[part].updatedAt = 0
+        }
+      }
+    },
+
+    setCppNavigationRoute(routeName) {
+      this.cppNavigationRoute = routeName || 'console'
     },
 
     setActiveNavigationParts(parts) {
@@ -407,29 +464,41 @@ export const useSchedulerStore = defineStore('scheduler', {
       navigationCoordinator(this).setActiveParts(this.activeNavigationParts)
     },
 
-    refreshActiveNavigation() {
-      return navigationCoordinator(this).refreshActive()
+    refreshActiveNavigation(options = {}) {
+      if (this.cppStarted && this.cppNavigationRoute !== 'management') return this.refreshCpp({ force: Boolean(options.force) })
+      return navigationCoordinator(this).refreshActive(options)
     },
 
     async _loadNavigationPartsNow(parts) {
-      const payload = await api.navigationBootstrap(parts)
-      this.applyNavigationBootstrap(payload)
-      return payload
+      const covered = [...new Set(parts.flatMap(part => part === 'revenue'
+        ? ['revenue', 'audit'] : part === 'management'
+          ? ['management', 'adminUsers', 'ticketCatalog'] : [part]))]
+      const scope = this.dataSync
+      return this.trackPageSync(covered, async () => {
+        const payload = await api.navigationBootstrap(parts)
+        if (this.dataSync === scope) this.applyNavigationBootstrap(payload)
+        return payload
+      })
     },
 
     async _loadDirectNavigationPartsNow(parts) {
       if (parts.includes('accountDetails')) await this.refreshAccountDetails()
+      if (parts.includes('cppCatalog')) {
+        const scope = this.dataSync
+        const catalog = await this.trackPageSync(['cppCatalog'], () => api.cppTicketCatalog())
+        if (this.dataSync !== scope) return
+        this.cppTicketCatalog = catalog
+        this.persistBusinessSnapshot()
+      }
     },
 
     async _refreshNavigationPartsNow(parts) {
       if (!parts.length) return
-      const payload = await api.navigationBootstrap(parts)
-      this.applyNavigationBootstrap(payload)
-      return payload
+      return this._loadNavigationPartsNow(parts)
     },
 
     async _refreshDirectNavigationPartsNow(parts) {
-      if (parts.includes('accountDetails')) await this.refreshAccountDetails()
+      return this._loadDirectNavigationPartsNow(parts)
     },
 
     applyNavigationBootstrap(payload = {}) {
@@ -519,7 +588,7 @@ export const useSchedulerStore = defineStore('scheduler', {
     async _refreshAllNow() {
       const requestSeq = ++this.coreRequestSeq
       try {
-        const payload = await api.navigationBootstrap(['core'])
+        const payload = await this.trackPageSync(['core'], () => api.navigationBootstrap(['core']))
         const core = payload.parts?.core || {}
         if (requestSeq >= this.coreAppliedSeq) {
           this.coreAppliedSeq = requestSeq
@@ -546,7 +615,9 @@ export const useSchedulerStore = defineStore('scheduler', {
     },
 
     async _refreshAccountDetailsNow() {
-      const accounts = await api.accounts()
+      const scope = this.dataSync
+      const accounts = await this.trackPageSync(['accountDetails'], () => api.accounts())
+      if (this.dataSync !== scope) return this.accounts
       this.accounts = accounts && typeof accounts === 'object' && !Array.isArray(accounts)
         ? accounts
         : {}
@@ -559,16 +630,18 @@ export const useSchedulerStore = defineStore('scheduler', {
 
     refreshPublicTasks({ force = true } = {}) {
       if (!force) {
-        if (this.publicTasksLoaded) return Promise.resolve(this.publicTasks)
         return this.ensureNavigationParts(['instances']).then(() => this.publicTasks)
       }
       return coalescedRequest(publicTaskRequests, this, async () => {
+        const scope = this.dataSync
         try {
-          const response = await api.adminPublicTasks(1000)
+          const response = await this.trackPageSync(['instances'], () => api.adminPublicTasks(1000))
+          if (this.dataSync !== scope) return this.publicTasks
           this.publicTasks = Array.isArray(response.tasks) ? response.tasks : []
           this.publicTasksLoaded = true
           this.persistBusinessSnapshot()
         } catch (error) {
+          if (this.dataSync !== scope) return this.publicTasks
           this.publicTasksLoaded = true
           throw error
         }
@@ -578,18 +651,17 @@ export const useSchedulerStore = defineStore('scheduler', {
 
     refreshNavigationSettings({ superAdmin = false, force = true } = {}) {
       if (!force) {
-        if (this.navigationSettingsLoaded) {
-          return Promise.resolve({ push: this.pushSettings, bhyg: this.bhygSettings })
-        }
         return this.ensureNavigationParts(['settings']).then(() => ({
           push: this.pushSettings,
           bhyg: this.bhygSettings,
         }))
       }
-      return coalescedRequest(settingsRequests, this, async () => {
+      return coalescedRequest(settingsRequests, this, () => this.trackPageSync(['settings'], async () => {
+        const scope = this.dataSync
         const pushRequest = api.pushSettings()
         const bhygRequest = superAdmin ? api.bhygSettings() : Promise.resolve(null)
         const [pushResult, bhygResult] = await Promise.allSettled([pushRequest, bhygRequest])
+        if (this.dataSync !== scope) return { push: this.pushSettings, bhyg: this.bhygSettings }
         if (pushResult.status === 'fulfilled') this.pushSettings = pushResult.value
         if (superAdmin && bhygResult.status === 'fulfilled') {
           this.bhygSettings = bhygResult.value
@@ -599,20 +671,23 @@ export const useSchedulerStore = defineStore('scheduler', {
         const failure = [pushResult, bhygResult].find(result => result.status === 'rejected')
         if (failure) throw failure.reason
         return { push: this.pushSettings, bhyg: this.bhygSettings }
-      })
+      }))
     },
 
     refreshAdminUsers({ force = true } = {}) {
       if (!force) {
-        if (this.adminUsersLoaded) return Promise.resolve(this.adminUsers)
         return this.ensureNavigationParts(['adminUsers']).then(() => this.adminUsers)
       }
       return coalescedRequest(adminUserRequests, this, async () => {
+        const scope = this.dataSync
         try {
-          this.adminUsers = await api.adminUsers()
+          const users = await this.trackPageSync(['adminUsers'], () => api.adminUsers())
+          if (this.dataSync !== scope) return this.adminUsers
+          this.adminUsers = users
           this.adminUsersLoaded = true
           this.persistBusinessSnapshot()
         } catch (error) {
+          if (this.dataSync !== scope) return this.adminUsers
           this.adminUsersLoaded = true
           throw error
         }
@@ -622,15 +697,18 @@ export const useSchedulerStore = defineStore('scheduler', {
 
     refreshTicketCatalog({ force = true } = {}) {
       if (!force) {
-        if (this.ticketCatalogLoaded) return Promise.resolve(this.ticketCatalog)
         return this.ensureNavigationParts(['ticketCatalog']).then(() => this.ticketCatalog)
       }
       return coalescedRequest(ticketCatalogRequests, this, async () => {
+        const scope = this.dataSync
         try {
-          this.ticketCatalog = await api.adminTicketCatalog()
+          const catalog = await this.trackPageSync(['ticketCatalog'], () => api.adminTicketCatalog())
+          if (this.dataSync !== scope) return this.ticketCatalog
+          this.ticketCatalog = catalog
           this.ticketCatalogLoaded = true
           this.persistBusinessSnapshot()
         } catch (error) {
+          if (this.dataSync !== scope) return this.ticketCatalog
           this.ticketCatalogLoaded = true
           throw error
         }
@@ -648,7 +726,6 @@ export const useSchedulerStore = defineStore('scheduler', {
     /** 拉审计历史（切页面不丢，定时刷新用） */
     refreshAudit({ force = true } = {}) {
       if (!force) {
-        if (this.auditLoaded) return Promise.resolve()
         return this.ensureNavigationParts(['audit'])
       }
       return coalescedRequest(auditRequests, this, () => this._refreshAuditNow())
@@ -658,15 +735,16 @@ export const useSchedulerStore = defineStore('scheduler', {
       const requestSeq = ++this.auditRequestSeq
       try {
         // 完整生命周期包含总申请、已启动、已结束执行与成功订单，供页面按活动批次聚合。
-        const payload = await api.navigationBootstrap(['audit'])
+        const payload = await this.trackPageSync(['audit'], () => api.navigationBootstrap(['audit']))
         const audit = payload.parts?.audit || {}
         const results = Array.isArray(audit.results) ? audit.results : []
         const applications = Array.isArray(audit.applications) ? audit.applications : []
         if (requestSeq >= this.auditAppliedSeq) {
           this.auditAppliedSeq = requestSeq
           const changed = applyAuditSnapshot(this, { results, applications })
+          const firstSuccess = !this.auditLoaded
           this.auditLoaded = true
-          if (changed) this.persistBusinessSnapshot()
+          if (changed || firstSuccess) this.persistBusinessSnapshot()
         }
       } catch (e) {
         if (requestSeq >= this.auditAppliedSeq) {

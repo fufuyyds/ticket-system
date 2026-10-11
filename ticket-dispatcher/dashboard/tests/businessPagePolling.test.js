@@ -26,8 +26,8 @@ test('收益和管理页保留显式刷新，后台刷新由全局调度器负�
   const revenue = source('src/components/RevenueCenter.vue')
   const management = source('src/components/AdminManagement.vue')
 
-  assert.match(revenue, /@click="refreshRevenue\(true\)"/)
-  assert.match(management, /@click="refreshAll"/)
+  assert.match(revenue, /@refresh="refreshRevenue\(true\)"/)
+  assert.match(management, /@refresh="refreshAll\(\)\.catch\(\(\) => \{\}\)"/)
   assert.doesNotMatch(revenue, /createPageSilentRefresh/)
   assert.doesNotMatch(management, /createPageSilentRefresh/)
 })

@@ -337,17 +337,13 @@ async function updateTask() {
 async function submitTask() { submitMessage.value = ''; submitOk.value = false; const ticket = selectedTicket.value; const result = await run(() => cppApi.submitTask({ token: sessionToken.value, event_id: String(selectedCatalogTicket.value.project_id), event_name: eventInfo.value.name || selectedCatalogTicket.value.display_name, session_name: formatEventDate(ticket.event_start) || eventInfo.value.name || selectedCatalogTicket.value.display_name, ticket_name: ticket.name, xianyu_order_id: xianyuOrderId.value, quantity: selectedQuantity.value, buyers: selectedTicketRequiresBuyer.value ? selectedBuyers.value.map(buyer => buyer.name) : [], buyer_ids: selectedTicketRequiresBuyer.value ? selectedBuyerIds.value : [], sale_time: ticket.sale_start || '', expected_revenue_cents: 0 })); if (!result) { submitMessage.value = message.value; message.value = ''; return } xianyuOrderId.value = ''; await refreshTasks(); submitOk.value = true; submitMessage.value = result.updated ? '已更新上一个抢票申请的闲鱼订单号。' : '已提交抢票申请，当前状态：进行中。' }
 async function logout() { await run(() => cppApi.logout(sessionToken.value)); sessionStorage.removeItem('cppSessionToken'); sessionToken.value = ''; Object.keys(account).forEach(key => delete account[key]); lookupPhone.value = ''; lookupMessage.value = ''; lookupOk.value = false; lookupTasks.value = []; selectedLookupTaskId.value = ''; resetUpdateForm(); submitMessage.value = ''; message.value = '' }
 function maskPhone(value) { return String(value || '').replace(/^(\d{3})\d{4}(\d{4})$/, '$1****$2') }
-function formatTime(value) { return value ? new Date(Number(value) * 1000).toLocaleString('zh-CN', { hour12: false }) : '—' }
-function statusText(value) { return ({ pending: '待审核', approved: '已通过', provision_queued: '等待创建云服务器', provisioning: '创建云服务器', worker_booting: '等待云 Worker', dispatching: '派发中', provision_failed: '创建失败', dispatch_failed: '派发失败', starting: '启动中', running: '运行中', success: '成功', failed: '失败', rejected: '已拒绝', stopped: '已停止' })[value] || value }
-
 onMounted(async () => { sessionStorage.removeItem('cppAuthorizationToken'); authorizationCode.value = ''; authorizationToken.value = ''; clearLoginFields(); if (browserReload) sessionStorage.removeItem('cppSessionToken'); await loadTicketCatalog(); if (sessionToken.value) { const result = await run(() => cppApi.session(sessionToken.value)); if (result) { Object.assign(account, result.account); loginMethod.value = result.account.login_method || 'sms'; await refreshTasks(); return } sessionStorage.removeItem('cppSessionToken'); sessionToken.value = ''; message.value = '' } })
 onBeforeUnmount(() => clearInterval(countdownTimer))
 </script>
 
 <style scoped>
 .public-page {
-  font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
-    "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-family: var(--font-ui);
   font-size: 15px;
   line-height: 1.48;
   -webkit-font-smoothing: antialiased;

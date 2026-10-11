@@ -56,16 +56,6 @@ function groupRevenueOrders(successOrders) {
   return [...groups.values()].sort((left, right) => right.latest_at - left.latest_at)
 }
 
-export function buildRevenueOrderRows(attemptRows, applicationRows) {
-  const merged = mergeAuditApplicationRows(attemptRows, applicationRows)
-  const successOrders = buildAuditCampaigns(merged)
-    .flatMap(campaign => campaign.orders.map(order => ({
-      ...order,
-      campaign_title: campaign.title,
-    })))
-  return groupRevenueOrders(successOrders)
-}
-
 export function buildRevenueCampaigns(attemptRows, applicationRows) {
   const merged = mergeAuditApplicationRows(attemptRows, applicationRows)
   return buildAuditCampaigns(merged).map(campaign => {
@@ -175,26 +165,4 @@ export function revenueSummary(rows) {
     unpriced_orders: unpricedOrders,
     pending_orders: staleOrders + unpricedOrders,
   }
-}
-
-export function filterRevenueRows(
-  rows,
-  { query = '', ownerId = 'all', state = 'all' } = {},
-) {
-  const keyword = text(query).toLowerCase()
-  return (Array.isArray(rows) ? rows : []).filter(row => {
-    if (
-      ownerId !== 'all'
-      && !row.owners.some(owner => String(owner.id) === String(ownerId))
-    ) return false
-    if (state !== 'all' && revenuePriceState(row) !== state) return false
-    if (!keyword) return true
-    return [
-      row.xianyu_order_id,
-      ...row.bilibili_order_ids,
-      ...row.campaign_titles,
-      ...row.owners.map(owner => owner.name),
-      row.price?.item_title,
-    ].join(' ').toLowerCase().includes(keyword)
-  })
 }

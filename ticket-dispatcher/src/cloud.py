@@ -27,6 +27,7 @@ from urllib.parse import quote
 
 import httpx
 
+from .cloud_images import latest_standard_ubuntu_image
 from .paths import PUBLIC_TASKS_PATH, ROOT
 from .public_state_repository import PublicTaskRepository
 
@@ -75,10 +76,11 @@ class AliyunConfig:
     repo_ref: str = ""
     bootstrap_url: str = ""
     worker_boot_timeout: int = 300
+    configuration_id: str = ""
 
     @classmethod
-    def from_env(cls) -> "AliyunConfig":
-        return cls(
+    def from_env(cls, *, use_saved: bool = True) -> "AliyunConfig":
+        config = cls(
             access_key_id=_env("ALIYUN_ACCESS_KEY_ID"),
             access_key_secret=_env("ALIYUN_ACCESS_KEY_SECRET"),
             region_id=_env("ALIYUN_REGION_ID", "cn-shanghai"),
@@ -106,6 +108,10 @@ class AliyunConfig:
             bootstrap_url=_env("CLOUD_BOOTSTRAP_URL"),
             worker_boot_timeout=int(_env("CLOUD_WORKER_BOOT_TIMEOUT", "300")),
         )
+        if use_saved:
+            from .cloud_settings import CloudSettingsRepository
+            return CloudSettingsRepository().current(config)
+        return config
 
     def validate_for_create(self, program: str = "bhyg") -> None:
         program = _worker_program(program)
@@ -163,6 +169,17 @@ class AliyunEcsClient:
     def __init__(self, config: AliyunConfig | None = None, timeout: float = 30.0):
         self.config = config or AliyunConfig.from_env()
         self.timeout = timeout
+        self._uses_saved_settings = config is None or bool(self.config.configuration_id)
+
+    def _instance_client(self, instance_id: str):
+        """已创建实例使用原配置，避免调整默认账号或地域后失去管理能力。"""
+        if not self._uses_saved_settings:
+            return self
+        from .cloud_settings import CloudSettingsRepository
+        original = CloudSettingsRepository().for_instance(instance_id)
+        if original is None or original.configuration_id == self.config.configuration_id:
+            return self
+        return AliyunEcsClient(original, timeout=self.timeout)
 
     @staticmethod
     def _percent_encode(value: Any) -> str:
@@ -233,17 +250,10 @@ class AliyunEcsClient:
             "PageSize": 100,
         })
         images = ((data.get("Images") or {}).get("Image") or [])
-        keywords = ("ubuntu", "24.04")
-        candidates = []
-        for img in images:
-            text = " ".join(str(img.get(k, "")) for k in ("ImageId", "ImageName", "Description", "OSNameEn"))
-            lowered = text.lower()
-            if all(k in lowered for k in keywords):
-                candidates.append(img)
-        if not candidates:
+        image = latest_standard_ubuntu_image(images)
+        if image is None:
             raise RuntimeError("没有查询到 Ubuntu 24.04 公共镜像，请设置 ALIYUN_IMAGE_ID")
-        candidates.sort(key=lambda x: str(x.get("CreationTime") or ""), reverse=True)
-        return str(candidates[0]["ImageId"])
+        return str(image["ImageId"])
 
     def run_worker_instance(
         self,
@@ -301,6 +311,17 @@ class AliyunEcsClient:
         instance_ids = ((data.get("InstanceIdSets") or {}).get("InstanceIdSet") or [])
         if not instance_ids:
             raise RuntimeError(f"阿里云未返回 InstanceId：{data}")
+        if cfg.configuration_id:
+            from .cloud_settings import CloudSettingsRepository
+            try:
+                CloudSettingsRepository().bind_instance(str(instance_ids[0]), cfg)
+            except Exception:
+                # 不能持久化实例身份时立即回收，避免留下无法管理的付费实例。
+                try:
+                    self.request("DeleteInstance", {"InstanceId": instance_ids[0], "Force": "true"})
+                except Exception:
+                    log.exception("服务器配置绑定失败且回收失败: instance=%s", instance_ids[0])
+                raise
         return {
             "instance_id": instance_ids[0],
             "image_id": image_id,
@@ -309,9 +330,13 @@ class AliyunEcsClient:
             "zone_id": cfg.zone_id,
             "program": program,
             "bootstrap_mode": bootstrap_mode,
+            **({"configuration_id": cfg.configuration_id} if cfg.configuration_id else {}),
         }
 
     def describe_instance_network(self, instance_id: str) -> dict[str, Any]:
+        client = self._instance_client(instance_id)
+        if client is not self:
+            return client.describe_instance_network(instance_id)
         data = self.request("DescribeInstanceAttribute", {
             "RegionId": self.config.region_id,
             "InstanceId": instance_id,
@@ -366,6 +391,9 @@ class AliyunEcsClient:
         """停止 ECS；默认使用节省停机模式释放计算资源。"""
         if not instance_id:
             return {"skipped": True}
+        client = self._instance_client(instance_id)
+        if client is not self:
+            return client.stop_instance(instance_id, economical=economical, force=force)
         if not self.config.access_key_id or not self.config.access_key_secret:
             raise RuntimeError("缺少 ALIYUN_ACCESS_KEY_ID/ALIYUN_ACCESS_KEY_SECRET，不能停止 ECS")
         return self.request("StopInstance", {
@@ -379,6 +407,9 @@ class AliyunEcsClient:
         """启动一台已停止的 ECS 实例。"""
         if not instance_id:
             return {"skipped": True}
+        client = self._instance_client(instance_id)
+        if client is not self:
+            return client.start_instance(instance_id)
         if not self.config.access_key_id or not self.config.access_key_secret:
             raise RuntimeError("缺少 ALIYUN_ACCESS_KEY_ID/ALIYUN_ACCESS_KEY_SECRET，不能启动 ECS")
         return self.request("StartInstance", {
@@ -389,6 +420,9 @@ class AliyunEcsClient:
     def delete_instance(self, instance_id: str, *, force: bool = True) -> dict[str, Any]:
         if not instance_id:
             return {"skipped": True}
+        client = self._instance_client(instance_id)
+        if client is not self:
+            return client.delete_instance(instance_id, force=force)
         if not self.config.access_key_id or not self.config.access_key_secret:
             raise RuntimeError("缺少 ALIYUN_ACCESS_KEY_ID/ALIYUN_ACCESS_KEY_SECRET，不能释放 ECS")
         return self.request("DeleteInstance", {"InstanceId": instance_id, "Force": str(bool(force)).lower()})
@@ -407,6 +441,15 @@ class AliyunEcsClient:
         ))
         if not unique_ids:
             return {"skipped": True}
+        groups: dict[str, tuple[Any, list[str]]] = {}
+        for instance_id in unique_ids:
+            client = self._instance_client(instance_id)
+            key = client.config.configuration_id
+            if key not in groups:
+                groups[key] = (client, [])
+            groups[key][1].append(instance_id)
+        if len(groups) > 1 or next(iter(groups.values()))[0] is not self:
+            return {"groups": [client.delete_instances(ids, force=force) for client, ids in groups.values()]}
         if not self.config.access_key_id or not self.config.access_key_secret:
             raise RuntimeError("缺少 ALIYUN_ACCESS_KEY_ID/ALIYUN_ACCESS_KEY_SECRET，不能批量释放 ECS")
         client_token = hashlib.sha256(
