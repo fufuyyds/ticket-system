@@ -273,6 +273,8 @@ sudo env ADMIN_PREFIX=/ticket-fufu deploy/install-fail2ban-guard.sh
 
 规则不会把管理端 WebSocket 凭据过期产生的普通 `401` 当作暴力破解。
 
+新服务器从 GitHub 克隆、恢复加密数据和切换域名的操作见
+[`docs/deploy_new_server.md`](docs/deploy_new_server.md)。
 完整部署步骤见 [`docs/deploy_from_scratch.md`](docs/deploy_from_scratch.md)，网关安全说明见
 [`deploy/security-gateway.md`](deploy/security-gateway.md)。
 

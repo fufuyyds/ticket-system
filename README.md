@@ -117,6 +117,7 @@ npm test --prefix browser-extension/edge
 ## 部署与开发文档
 
 - [核心应用介绍与配置](ticket-dispatcher/README.md)
+- [从 GitHub 部署到新服务器并恢复数据](ticket-dispatcher/docs/deploy_new_server.md)
 - [从零部署](ticket-dispatcher/docs/deploy_from_scratch.md)
 - [PostgreSQL 运行状态与迁移](ticket-dispatcher/docs/runtime_state_postgres.md)
 - [云服务器设置](ticket-dispatcher/docs/cloud_server_settings.md)
