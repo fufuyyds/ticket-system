@@ -72,7 +72,7 @@ systemd 管理。管理员批准申请后，云创建服务创建 ECS，Worker �
 | `BHYG-main/` | BHYG 工具源码与资源 |
 | `biliticket1.3.1/` | Biliticket 工具与运行资源 |
 | `cppticket1.0.9/` | CPPTicket 工具与运行资源 |
-| `secure-backups/` | 已加密的历史运行数据备份 |
+| `secure-backups/` | 当前运行数据加密快照、校验文件与恢复说明 |
 
 ## 本地启动
 
@@ -130,5 +130,7 @@ npm test --prefix browser-extension/edge
 账号 Cookie、真实密钥、环境配置、数据库和本地运行目录不随源码提交，已在
 `.gitignore` 中排除。生产环境配置保存在服务器本地，仓库只提供配置模板。
 
-`secure-backups/` 中的历史备份使用 GPG AES-256 加密。克隆仓库只获取源码和加密备份，
+`secure-backups/` 保存一份使用 GPG AES-256 加密的运行数据快照，包含 PostgreSQL、
+SQLite、Redis 和必要的服务器配置。备份时间、范围、验证结果与解密方式见
+[备份说明](secure-backups/README.md)。克隆仓库只获取源码和加密备份，
 不会自动恢复线上账号或数据库；解密后的数据与备份口令不得提交到仓库。
