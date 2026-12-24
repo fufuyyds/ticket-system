@@ -4,13 +4,13 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const root = resolve(import.meta.dirname, '..')
-const component = readFileSync(resolve(root, 'src/components/CppAdminPage.vue'), 'utf8')
+const adapter = readFileSync(resolve(root, 'src/components/CppWorkerConsole.vue'), 'utf8')
+const component = readFileSync(resolve(root, 'src/components/WorkerConsole.vue'), 'utf8')
 
-test('CPP 已选任务的原生倒计时每秒刷新，而不是跟随五秒业务快照轮询', () => {
-  assert.match(component, /const CPP_LOG_REFRESH_MS = 1000/)
-  assert.match(
-    component,
-    /cppLogPollTimer = window\.setInterval\(\(\) => \{[\s\S]*?refreshSelectedTaskLogs\(\)[\s\S]*?\}, CPP_LOG_REFRESH_MS\)/,
-  )
-  assert.match(component, /if \(!pageActive \|\| document\.hidden \|\| !selectedTaskId\.value\) return/)
+test('CPP 倒计时使用任务订阅和增量校验，移除旧页两组定时请求', () => {
+  assert.match(adapter, /connectCppLogWs/)
+  assert.match(component, /useLogFeed\(\{/)
+  assert.match(adapter, /api\.cppTaskLogs\(taskId, cursor\)/)
+  assert.match(component, /props\.cppTaskLogs\(task\.task_id, cursor\)/)
+  assert.doesNotMatch(component, /cppLogPollTimer|refreshSelectedTaskLogs|CPP_LOG_REFRESH_MS/)
 })

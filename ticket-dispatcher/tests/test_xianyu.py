@@ -169,7 +169,7 @@ def test_removing_actual_revenue_restores_platform_amount_without_revealing_olde
     assert repository.latest_actual_reports([order_id])[order_id]["id"] == newest["id"]
 
 
-def test_actual_revenue_report_requires_image_and_order_scope(tmp_path, monkeypatch):
+def test_actual_revenue_report_allows_optional_image_and_keeps_order_scope(tmp_path, monkeypatch):
     repository = xianyu.XianyuRepository(
         str(tmp_path / "xianyu.db"),
         secret=b"x" * 32,
@@ -183,13 +183,19 @@ def test_actual_revenue_report_requires_image_and_order_scope(tmp_path, monkeypa
     )
     monkeypatch.setattr(xianyu, "_record_admin_operation", lambda *_a, **_k: None)
 
-    with pytest.raises(HTTPException) as missing:
-        xianyu.xianyu_actual_revenue_report(
-            order_id,
-            {"amount_yuan": "650.00"},
-            _request(role="admin", user_id=7),
+    without_image = xianyu.xianyu_actual_revenue_report(
+        order_id,
+        {"amount_yuan": "650.00"},
+        _request(role="admin", user_id=7),
+    )
+    assert without_image["order"]["amount_cents"] == 65000
+    assert without_image["report"]["evidence_available"] is False
+    assert repository.actual_report_evidence(without_image["report"]["id"]) is None
+    with pytest.raises(HTTPException) as no_evidence:
+        xianyu.xianyu_actual_revenue_evidence_content(
+            without_image["report"]["id"], _request(role="admin", user_id=7),
         )
-    assert missing.value.status_code == 400
+    assert no_evidence.value.status_code == 404
 
     png = base64.b64encode(b"\x89PNG\r\n\x1a\nproof").decode("ascii")
     saved = xianyu.xianyu_actual_revenue_report(
@@ -202,6 +208,7 @@ def test_actual_revenue_report_requires_image_and_order_scope(tmp_path, monkeypa
         _request(role="admin", user_id=7),
     )
     assert saved["order"]["amount_cents"] == 65000
+    assert saved["report"]["evidence_available"] is True
     evidence = xianyu.xianyu_actual_revenue_evidence(
         saved["report"]["id"],
         _request(role="admin", user_id=7),
@@ -216,6 +223,18 @@ def test_actual_revenue_report_requires_image_and_order_scope(tmp_path, monkeypa
     assert evidence_content.headers["cache-control"] == "private, max-age=86400, immutable"
     assert evidence_content.headers["vary"] == "Authorization, X-Admin-Perspective"
     assert evidence_content.headers["x-content-type-options"] == "nosniff"
+
+    reused = xianyu.xianyu_actual_revenue_report(
+        order_id,
+        {"amount_yuan": "620.00", "evidence_report_id": saved["report"]["id"]},
+        _request(role="admin", user_id=7),
+    )
+    assert reused["report"]["evidence_available"] is True
+    cleared = xianyu.xianyu_actual_revenue_report(
+        order_id, {"amount_yuan": "0.00"}, _request(role="admin", user_id=7),
+    )
+    assert cleared["order"]["amount_cents"] == 0
+    assert cleared["report"]["evidence_available"] is False
 
     removed = xianyu.xianyu_actual_revenue_remove(
         order_id,
@@ -244,6 +263,23 @@ def test_actual_revenue_report_requires_image_and_order_scope(tmp_path, monkeypa
             _request(role="admin", user_id=8),
         )
     assert hidden_content.value.status_code == 404
+
+
+@pytest.mark.parametrize("evidence", [
+    {"evidence_data_url": "invalid-image"},
+    {"evidence_report_id": 999},
+])
+def test_optional_evidence_still_rejects_invalid_supplied_images(tmp_path, monkeypatch, evidence):
+    repository = xianyu.XianyuRepository(str(tmp_path / "xianyu.db"), secret=b"x" * 32)
+    order_id = "3316528560039024990"
+    monkeypatch.setattr(xianyu, "_repository", lambda: repository)
+    monkeypatch.setattr(xianyu, "_visible_success_xianyu_owners", lambda _user: {order_id: 7})
+    with pytest.raises(HTTPException) as invalid:
+        xianyu.xianyu_actual_revenue_report(
+            order_id, {"amount_yuan": "650.00", **evidence}, _request(role="admin", user_id=7),
+        )
+    assert invalid.value.status_code == 400
+    assert repository.latest_actual_reports([order_id]) == {}
 
 
 def test_xianyu_sessions_are_isolated_by_admin(tmp_path):
@@ -450,16 +486,11 @@ def test_visible_xianyu_orders_require_success_and_owner_scope(monkeypatch):
             ]
 
     store = Store()
-    monkeypatch.setattr(
-        xianyu,
-        "_audit_snapshot_for_user",
-        lambda user: {
-            "results": store.get_audit_attempts(owner_admin_id=user["id"]),
-            "applications": store.get_audit_applications(owner_admin_id=user["id"]),
-        },
+    owners = xianyu._visible_success_xianyu_owners(
+        {"id": 7, "role": "admin"},
+        attempts=store.get_audit_attempts(owner_admin_id=7),
+        applications=store.get_audit_applications(owner_admin_id=7),
     )
-
-    owners = xianyu._visible_success_xianyu_owners({"id": 7, "role": "admin"})
     assert set(owners) == {"3316528560039024990"}
     assert owners == {
         "3316528560039024990": 7,
@@ -508,6 +539,7 @@ def test_first_screen_snapshots_use_local_cached_data_only(monkeypatch):
     assert revenue["session"]["connected"] is True
     assert revenue["orders"] == [{
         "order_id": order_id,
+        "owner_admin_id": 7,
         "amount_cents": 1200,
         "status_text": "交易成功",
         "cached": True,
@@ -558,7 +590,7 @@ def test_price_endpoint_keeps_missing_login_explicit(monkeypatch):
     assert "amount_cents" not in result["orders"][0]
 
 
-def test_price_endpoint_only_clears_session_after_spaced_expiry_confirmations(
+def test_price_endpoint_keeps_recovery_credentials_after_spaced_expiry_confirmations(
     tmp_path,
     monkeypatch,
 ):
@@ -604,7 +636,8 @@ def test_price_endpoint_only_clears_session_after_spaced_expiry_confirmations(
         _request(role="admin", user_id=7),
     ))
 
-    assert first["session"]["connected"] is True
+    assert first["session"]["connected"] is False
+    assert first["session"]["verification_state"] == "expired"
     assert "保留登录状态" in first["orders"][0]["error"]
     assert repository.load_cookies(7) is not None
 
@@ -613,7 +646,7 @@ def test_price_endpoint_only_clears_session_after_spaced_expiry_confirmations(
         _request(role="admin", user_id=7),
     ))
 
-    assert same_burst["session"]["connected"] is True
+    assert same_burst["session"]["connected"] is False
     assert "保留登录状态" in same_burst["orders"][0]["error"]
 
     clock["now"] += xianyu._SESSION_EXPIRY_CONFIRM_INTERVAL_SECONDS
@@ -624,7 +657,8 @@ def test_price_endpoint_only_clears_session_after_spaced_expiry_confirmations(
 
     assert second["session"]["connected"] is False
     assert "重新扫码登录" in second["orders"][0]["error"]
-    assert repository.load_cookies(7) is None
+    assert repository.load_cookies(7) is not None
+    assert repository.status(7)["verification_state"] == "expired"
 
 
 def test_non_forced_price_refresh_never_counts_or_clears_expired_session(
@@ -673,7 +707,8 @@ def test_non_forced_price_refresh_never_counts_or_clears_expired_session(
             {"order_ids": [order_id]},
             _request(role="admin", user_id=7),
         ))
-        assert result["session"]["connected"] is True
+        assert result["session"]["connected"] is False
+        assert result["session"]["has_session"] is True
         assert "保留登录状态" in result["orders"][0]["error"]
         clock["now"] += xianyu._SESSION_EXPIRY_CONFIRM_INTERVAL_SECONDS
 
@@ -774,7 +809,7 @@ def test_order_price_endpoint_limits_upstream_concurrency_to_two(monkeypatch):
         def save_price(self, value):
             return {**value, "cached": False}
 
-        def save_session(self, *_args):
+        def save_session(self, *_args, **_kwargs):
             return self.status(1)
 
         def status(self, _owner_admin_id):
@@ -943,7 +978,7 @@ def test_merchant_order_request_uses_seller_post_contract():
     assert captured["headers"]["idle_site_biz_code"] == "COMMONPRO"
 
 
-def test_missing_application_query_filters_activity_owner_item_and_current_tasks(monkeypatch):
+def test_missing_application_query_filters_activity_owner_item_and_current_tasks(tmp_path, monkeypatch):
     existing_order = "3316528560039024990"
     missing_order = "3316528560039024991"
     other_item_order = "3316528560039024992"
@@ -958,7 +993,7 @@ def test_missing_application_query_filters_activity_owner_item_and_current_tasks
         async def aclose(self):
             return None
 
-    class Repository:
+    class Repository(xianyu.XianyuRepository):
         def statuses(self, owner_ids):
             assert owner_ids is None
             return [
@@ -973,10 +1008,10 @@ def test_missing_application_query_filters_activity_owner_item_and_current_tasks
         def status(self, owner_admin_id):
             return {"owner_admin_id": owner_admin_id, "connected": True, "account_name": "代理七闲鱼"}
 
-        def save_session(self, *_args):
+        def save_session(self, *_args, **_kwargs):
             return None
 
-    async def fetch(client, status):
+    async def fetch(client, status, **_kwargs):
         assert client.owner_admin_id == 7
         assert status == "pending_ship"
         return {
@@ -994,7 +1029,7 @@ def test_missing_application_query_filters_activity_owner_item_and_current_tasks
         spec_calls.append((client.owner_admin_id, order_id))
         return {"spec_name": "票类", "spec_value": "普"}
 
-    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository())
+    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository(str(tmp_path / "xianyu.db"), secret=b"x" * 32))
     monkeypatch.setattr(xianyu, "_client_from_cookie_records", lambda records: Client(records[0]["owner_admin_id"]))
     monkeypatch.setattr(xianyu, "_fetch_merchant_orders", fetch)
     monkeypatch.setattr(xianyu, "_fetch_order_spec", fetch_spec)
@@ -1076,7 +1111,7 @@ def test_missing_application_query_filters_activity_owner_item_and_current_tasks
     }]
 
 
-def test_missing_application_query_accepts_multiple_campaign_sale_windows(monkeypatch):
+def test_missing_application_query_accepts_multiple_campaign_sale_windows(tmp_path, monkeypatch):
     first_order = "3316528560039024990"
     second_order = "3316528560039024991"
 
@@ -1086,17 +1121,17 @@ def test_missing_application_query_accepts_multiple_campaign_sale_windows(monkey
         async def aclose(self):
             return None
 
-    class Repository:
+    class Repository(xianyu.XianyuRepository):
         def statuses(self, _owner_ids):
             return [{"owner_admin_id": 7, "connected": True, "account_name": "代理七闲鱼"}]
 
         def load_cookies(self, _owner_admin_id):
             return [{"name": "cookie2", "value": "session"}]
 
-        def save_session(self, *_args):
+        def save_session(self, *_args, **_kwargs):
             return None
 
-    async def fetch(_client, status):
+    async def fetch(_client, status, **_kwargs):
         return {
             "orders": [
                 {"order_id": first_order, "item_id": "9876543210", "status": status, "status_text": "待发货", "created_at": "2026-08-15 12:10:00"},
@@ -1105,7 +1140,7 @@ def test_missing_application_query_accepts_multiple_campaign_sale_windows(monkey
             "truncated": False,
         }
 
-    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository())
+    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository(str(tmp_path / "xianyu.db"), secret=b"x" * 32))
     monkeypatch.setattr(xianyu, "_client_from_cookie_records", lambda _records: Client())
     monkeypatch.setattr(xianyu, "_fetch_merchant_orders", fetch)
     monkeypatch.setattr(xianyu, "_fetch_order_spec", lambda *_args: asyncio.sleep(0, result={}))
@@ -1146,7 +1181,7 @@ def test_missing_application_query_accepts_multiple_campaign_sale_windows(monkey
     assert result["unmatched_application_count"] == 0
 
 
-def test_missing_application_query_selects_cpp_activity_from_bilibili_entry(monkeypatch):
+def test_missing_application_query_selects_cpp_activity_from_bilibili_entry(tmp_path, monkeypatch):
     cpp_order_id = "3316528560039024990"
 
     class Client:
@@ -1155,17 +1190,17 @@ def test_missing_application_query_selects_cpp_activity_from_bilibili_entry(monk
         async def aclose(self):
             return None
 
-    class Repository:
+    class Repository(xianyu.XianyuRepository):
         def statuses(self, _owner_ids):
             return [{"owner_admin_id": 7, "connected": True, "account_name": "代理七闲鱼"}]
 
         def load_cookies(self, _owner_admin_id):
             return [{"name": "cookie2", "value": "session"}]
 
-        def save_session(self, *_args):
+        def save_session(self, *_args, **_kwargs):
             return None
 
-    async def fetch(_client, status):
+    async def fetch(_client, status, **_kwargs):
         return {
             "orders": [{
                 "order_id": cpp_order_id,
@@ -1177,7 +1212,7 @@ def test_missing_application_query_selects_cpp_activity_from_bilibili_entry(monk
             "truncated": False,
         }
 
-    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository())
+    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository(str(tmp_path / "xianyu.db"), secret=b"x" * 32))
     monkeypatch.setattr(xianyu, "_client_from_cookie_records", lambda _records: Client())
     monkeypatch.setattr(xianyu, "_fetch_merchant_orders", fetch)
     monkeypatch.setattr(xianyu, "_fetch_order_spec", lambda *_args: asyncio.sleep(0, result={}))
@@ -1212,7 +1247,7 @@ def test_missing_application_query_selects_cpp_activity_from_bilibili_entry(monk
     assert result["unmatched_applications"] == []
 
 
-def test_missing_application_query_supports_multiple_spec_filters(monkeypatch):
+def test_missing_application_query_supports_multiple_spec_filters(tmp_path, monkeypatch):
     class Client:
         def __init__(self):
             self.cookies = httpx.Cookies()
@@ -1220,17 +1255,17 @@ def test_missing_application_query_supports_multiple_spec_filters(monkeypatch):
         async def aclose(self):
             return None
 
-    class Repository:
+    class Repository(xianyu.XianyuRepository):
         def statuses(self, _owner_ids):
             return [{"owner_admin_id": 7, "connected": True, "account_name": "代理七闲鱼"}]
 
         def load_cookies(self, _owner_admin_id):
             return [{"name": "cookie2", "value": "session"}]
 
-        def save_session(self, *_args):
+        def save_session(self, *_args, **_kwargs):
             return None
 
-    async def fetch(_client, status):
+    async def fetch(_client, status, **_kwargs):
         return {
             "orders": [
                 {
@@ -1273,7 +1308,7 @@ def test_missing_application_query_supports_multiple_spec_filters(monkeypatch):
             "truncated": False,
         }
 
-    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository())
+    monkeypatch.setattr(xianyu, "_repository_for", lambda _user: Repository(str(tmp_path / "xianyu.db"), secret=b"x" * 32))
     monkeypatch.setattr(xianyu, "_client_from_cookie_records", lambda _records: Client())
     monkeypatch.setattr(xianyu, "_fetch_merchant_orders", fetch)
     monkeypatch.setattr(xianyu, "_fetch_order_spec", lambda *_args: asyncio.sleep(0, result={
@@ -1343,7 +1378,7 @@ def test_super_admin_queries_each_order_with_its_owner_session(monkeypatch):
         def save_price(self, value):
             return value
 
-        def save_session(self, _name, _account_id, _cookies, owner_admin_id):
+        def save_session(self, _name, _account_id, _cookies, owner_admin_id, **_kwargs):
             saved.append(owner_admin_id)
 
         def status(self, owner_admin_id):
@@ -1507,15 +1542,18 @@ def test_confirmed_qr_keeps_login_when_account_metadata_is_temporarily_unavailab
             return None
 
     class Repository:
-        def save_session(self, account_name, account_id, cookies, owner_admin_id):
+        def save_session(self, account_name, account_id, cookies, owner_admin_id, *, verified):
             assert owner_admin_id == 1
             assert account_name == "已扫码闲鱼账号"
             assert account_id == ""
+            assert verified is False
             assert {item["name"] for item in cookies} >= {
                 "_m_h5_tk", "unb", "cookie2",
             }
             return {
-                "connected": True,
+                "connected": False,
+                "has_session": True,
+                "verification_state": "pending",
                 "account_name": account_name,
                 "account_id": account_id,
             }
@@ -1540,7 +1578,8 @@ def test_confirmed_qr_keeps_login_when_account_metadata_is_temporarily_unavailab
     ))
 
     assert result["status"] == "confirmed"
-    assert result["session"]["connected"] is True
+    assert result["session"]["connected"] is False
+    assert result["session"]["verification_state"] == "pending"
     assert session_id not in xianyu._pending_qr
 
 
@@ -1650,3 +1689,47 @@ def test_face_verification_success_follows_login_url_and_collects_unb():
     assert result["status"] == "confirmed"
     assert pending.status == "confirmed"
     assert xianyu._cookie_value(pending.client, "unb") == "10001"
+
+
+def test_reconciliation_product_catalog_uses_visible_sellers_and_returns_only_products(monkeypatch):
+    from contextlib import asynccontextmanager
+    from src.platform import xianyu_broadcast as broadcast, xianyu_order_preview as preview
+
+    repository = SimpleNamespace(statuses=lambda ids: [
+        {"owner_admin_id": 7, "connected": True}, {"owner_admin_id": 8, "connected": True},
+        {"owner_admin_id": 9, "connected": True}, {"owner_admin_id": 10, "connected": False},
+    ])
+    monkeypatch.setattr(xianyu, "_repository_for", lambda user: repository)
+    monkeypatch.setattr(xianyu, "_visible_owner_ids_for", lambda user: {7, 8, 10})
+    monkeypatch.setattr(xianyu, "_can_access_owner", lambda user, owner: owner in {7, 8, 10})
+    calls = []
+
+    @asynccontextmanager
+    async def session(repo, owner):
+        assert repo is repository
+        yield owner, "seller", object()
+
+    async def orders(client, cache, **kwargs):
+        calls.append(client)
+        if client == 7:
+            return [
+                {"item_id": "1234567890", "title": "测试商品甲", "status": "shipped", "buyer": "private"},
+                {"item_id": "1234567890", "title": "测试商品甲", "status": "completed"},
+            ], False
+        return [{"item_id": "9876543210", "title": "测试商品乙", "status": "pending_ship"}], False
+
+    monkeypatch.setattr(broadcast, "_seller_session", session)
+    monkeypatch.setattr(preview, "preview_orders", orders)
+    request = _request(role="super_admin", user_id=7)
+    result = asyncio.run(xianyu.xianyu_reconciliation_products(request))
+    assert calls == [7, 8]
+    assert result == {"items": [
+        {"item_id": "1234567890", "title": "测试商品甲"},
+        {"item_id": "9876543210", "title": "测试商品乙"},
+    ], "errors": []}
+    calls.clear()
+    selected = asyncio.run(xianyu.xianyu_reconciliation_products(request, "8"))
+    assert calls == [8] and selected["items"] == result["items"][1:]
+    with pytest.raises(HTTPException) as unauthorized:
+        asyncio.run(xianyu.xianyu_reconciliation_products(request, "9"))
+    assert unauthorized.value.status_code == 404

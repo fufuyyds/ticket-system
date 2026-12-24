@@ -165,3 +165,21 @@ def test_recovered_public_task_uses_original_cloud_task_id():
     assert record["task_id"] == "utask-original"
     assert record["job_id"] == "job-recovery"
     assert record["recovery_source"] == "persisted_success_result"
+
+
+def test_public_task_repositories_keep_two_thousand_records(tmp_path):
+    from src.public_state_repository import JsonPublicTaskRepository, MAX_PUBLIC_TASKS
+    from src.postgres_state_repository import PostgresPublicTaskRepository, MAX_PUBLIC_TASKS as POSTGRES_LIMIT
+
+    assert MAX_PUBLIC_TASKS == POSTGRES_LIMIT == 2000
+    repository = JsonPublicTaskRepository(str(tmp_path / 'tasks.json'))
+    repository.upsert_many([{'task_id': str(index), 'status': 'pending_review'} for index in range(2001)])
+    rows = repository.snapshot()
+    assert len(rows) == 2000 and rows[0]['task_id'] == '1' and rows[-1]['task_id'] == '2000'
+
+    class FakeConnection:
+        def execute(self, query, parameters):
+            assert 'DELETE FROM runtime_public_tasks' in query
+            assert parameters == (1999,)
+
+    PostgresPublicTaskRepository._trim(FakeConnection())

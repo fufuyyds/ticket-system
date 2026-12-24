@@ -6,25 +6,18 @@ import { resolve } from 'node:path'
 const root = resolve(import.meta.dirname, '..')
 const source = path => readFileSync(resolve(root, path), 'utf8')
 
-test('CPP 管理端保留 B 站工作台的核心视觉结构并覆盖五个板块', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  for (const marker of [
-    'task-view-card',
-    'campaign-spotlight',
-    'request-control-card',
-    'cpp-task-grid',
-    'cpp-live-log-panel',
-    'cpp-directory-layout',
-    'audit-analytics-grid',
-    'cpp-revenue-workspace',
-    'cpp-management-workspace',
-  ]) assert.match(cpp, new RegExp(marker))
-  for (const kind of ['console', 'accounts', 'audit', 'revenue', 'management']) {
-    assert.match(cpp, new RegExp(`${kind}:`))
-  }
-  assert.match(cpp, /<PageHeader/)
-  assert.match(cpp, /useSchedulerStore/)
-  assert.doesNotMatch(cpp, /api\.workers|api\.accounts\(/)
+test('CPP 管理端给每个页面使用当前路由指定的组件', () => {
+  const app = source('src/App.vue')
+  const accounts = source('src/components/CppAdminPage.vue')
+  assert.match(app, /isConsoleRoute\.value\) return CppWorkerConsole/)
+  assert.match(app, /route\.name === 'audit'\) return CppAuditPanel/)
+  assert.match(app, /route\.name === 'revenue'\) return CppRevenueCenter/)
+  assert.match(app, /route\.name === 'accounts'\) return CppAdminPage/)
+  assert.match(app, /return defaultComponent/)
+  assert.match(accounts, /<PageHeader title="账号管理"/)
+  assert.match(accounts, /class="cpp-directory-layout account-directory-layout"/)
+  assert.match(accounts, /useSchedulerStore/)
+  assert.doesNotMatch(accounts, /pageKind|cpp-revenue-workspace|cpp-audit-review|cpp-console-workspace|cpp-management-workspace/)
 })
 
 test('CPP 账号管理在 B 站同款侧边抽屉内支持两种登录方式', () => {
@@ -82,7 +75,7 @@ test('CPP 代理筛选也复用超级管理员、一级代理、二级代理的�
 
   assert.match(cpp, /import \{ mergeOwnerDirectory, ownerRoleText \} from '\.\.\/ownerDirectory\.js'/)
   assert.match(cpp, /store\.cppSnapshot\.owners/)
-  assert.match(cpp, /mergeOwnerDirectory\(\s*cppOwnerDirectory\.value,\s*consoleTasks\.value,\s*auth\.state\.user,/s)
+  assert.match(cpp, /mergeOwnerDirectory\(\s*cppOwnerDirectory\.value,\s*activityAccounts\.value,\s*auth\.state\.user,/s)
   assert.match(cpp, /ownerRoleText\(owner, auth\.state\.user\)/)
 })
 
@@ -110,129 +103,6 @@ test('CPP 账号按活动和开抢批次分类并只保留刷新与删除操作'
   assert.match(accountTable, /title="刷新账号"/)
   assert.match(accountTable, /title="删除账号"/)
   assert.doesNotMatch(accountTable, /title="查看日志"|title="查看申请"/)
-})
-
-test('CPP 任务卡字段和操作按钮复用 B 站展示规则', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const card = cpp.slice(cpp.indexOf('<article v-for="task in pagedTasks"'), cpp.indexOf('</article>', cpp.indexOf('<article v-for="task in pagedTasks"')) + 10)
-
-  assert.match(card, /cppTaskAccountName\(task, data\.accounts\)/)
-  assert.match(card, /cppTaskTarget\(task\)/)
-  assert.match(card, /cppTaskSaleTime\(task\.sale_time\)/)
-  assert.match(card, /cppTaskBuyerText\(task, data\.accounts\)/)
-  assert.match(card, /<dt>闲鱼订单<\/dt>/)
-  assert.match(card, /task\.xianyu_order_id \|\| '—'/)
-  assert.match(card, /class="[^"]*card-actions[^"]*"/)
-  assert.doesNotMatch(card, /启动 CPP|确认成功|<dt>订单号<\/dt>/)
-  assert.match(card, /重新派发/)
-})
-
-test('CPP 成功卡保留历史结果，但不再提供重复释放云服务器操作', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  assert.match(
-    cpp,
-    /function canReleaseCloud\(task\) \{[\s\S]*?task\.status !== 'success'/,
-  )
-  assert.match(cpp, /function isEnded\(task\) \{ return \['success','failed','rejected','terminated'\]/)
-})
-
-test('CPP 成功记录在云服务器已释放后提供与 B 站一致的删除记录操作', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const api = source('src/api.js')
-
-  assert.match(cpp, /v-if="canDeleteCppTaskRecord\(task\)"/)
-  assert.match(cpp, /@click="deleteCppTaskRecord\(task\)"/)
-  assert.match(cpp, /function canDeleteCppTaskRecord\(task\) \{[\s\S]*?cloud\.released_at/)
-  assert.match(cpp, /await api\.cppTaskDelete\(task\.task_id\)/)
-  assert.match(api, /cppTaskDelete: id => del\(`\/cpp\/admin\/tasks\/\$\{encodeURIComponent\(id\)\}`\)/)
-})
-
-test('CPP 创建失败卡片提供删除按钮并复用安全删除链路', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const card = cpp.slice(cpp.indexOf('<article v-for="task in pagedTasks"'), cpp.indexOf('</article>', cpp.indexOf('<article v-for="task in pagedTasks"')) + 10)
-
-  assert.match(card, /task\.status === 'provision_failed' \? '删除' : '删除记录'/)
-  assert.match(card, /:aria-busy="actionBusy\[task\.task_id\] === 'delete'"/)
-  assert.match(cpp, /function canDeleteCppTaskRecord\(task\) \{[\s\S]*?task\.status === 'provision_failed'[\s\S]*?cloud\.released_at/)
-  assert.match(cpp, /await confirmAction\(`[\s\S]*?\$\{task\.task_id\}[\s\S]*?`/)
-  assert.match(cpp, /await api\.cppTaskDelete\(task\.task_id\)/)
-})
-
-test('CPP 一键审批和一键释放复用 B 站按钮状态与文案', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  assert.match(cpp, /class="console-bulk-btn approve"/)
-  assert.match(cpp, /:aria-busy="bulkAction === 'approve'"/)
-  assert.match(cpp, /\{\{ bulkApproveLabel \}\}/)
-  assert.match(cpp, /:aria-busy="bulkAction === 'release'"/)
-  assert.match(cpp, /bulkAction === 'release' \? '正在一键释放…' : '一键释放'/)
-  assert.match(cpp, /\.console-bulk-btn\.release\{border-color:rgba\(169,70,117,\.17\);color:var\(--danger\);background:rgba\(169,70,117,\.07\)\}/)
-})
-
-test('CPP 单卡与批量审批释放复用 B 站确认和执行状态链路', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const act = cpp.slice(cpp.indexOf('async function act('), cpp.indexOf('async function approveAll('))
-  const approveAll = cpp.slice(cpp.indexOf('async function approveAll('), cpp.indexOf('async function stopAll('))
-  const stopAll = cpp.slice(cpp.indexOf('async function stopAll('), cpp.indexOf('async function selectTask('))
-
-  assert.match(act, /await confirmAction/)
-  assert.match(act, /审核并创建服务器/)
-  assert.match(act, /重新派发申请/)
-  assert.match(act, /释放云服务器/)
-  assert.match(approveAll, /await confirmAction/)
-  assert.match(approveAll, /批量审批/)
-  assert.match(stopAll, /批量释放/)
-  assert.match(cpp, /const bulkScopedTasks = computed/)
-  assert.match(cpp, /starting: '启动中'/)
-  assert.doesNotMatch(cpp, />停止<\/button>/)
-})
-
-test('CPP 审批确认框逐项复用 B 站的信息色、图标和按钮文案', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const act = cpp.slice(cpp.indexOf('async function act('), cpp.indexOf('async function approveAll('))
-  const approveAll = cpp.slice(cpp.indexOf('async function approveAll('), cpp.indexOf('async function stopAll('))
-
-  assert.match(act, /approve: \[[\s\S]*title: '审核并创建服务器', tone: 'default' \}\]/)
-  assert.doesNotMatch(act, /approve: \[[^\n]+confirmText: '开始创建'/)
-  assert.match(approveAll, /title: '批量审批', tone: 'default', confirmText: '开始创建'/)
-  assert.doesNotMatch(act, /start_instance: \[/)
-})
-
-test('CPP 任务卡逐项显示与 B 站相同的云 Worker 准备阶段', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const api = source('src/api.js')
-
-  assert.match(cpp, /provision_queued: '等待创建云服务器'/)
-  assert.match(cpp, /provisioning: '创建云服务器'/)
-  assert.match(cpp, /worker_booting: '等待云 worker'/)
-  assert.match(cpp, /dispatching: '派发中'/)
-  assert.match(cpp, /instance_stopping: '停止实例中'/)
-  assert.match(cpp, /instance_stopped: '已停止（节省停机）'/)
-  assert.match(cpp, /instance_starting: '启动实例中'/)
-  assert.match(cpp, /\? 'start_instance' : 'stop_instance'/)
-  assert.match(cpp, /stop_instance: \[/)
-  assert.doesNotMatch(cpp, /start_instance: \[/)
-  assert.match(api, /cppTaskLogs/)
-  assert.match(cpp, /api\.cppTaskLogs\(taskId\)/)
-  assert.doesNotMatch(cpp, /selectTask\(task\)[\s\S]{0,180}api\.cppAccountLogs\(task\.account_id\)/)
-})
-
-test('CPP 审计记录复用 B 站活动复盘的信息架构并仅聚合 CPP 任务', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-
-  for (const marker of [
-    '成功订单下单时间分布',
-    '成功订单构成',
-    '真实执行进度',
-    '代理抢票表现',
-    '成功订单明细',
-    'cpp-audit-analytics-grid',
-    'cpp-audit-campaign-panel',
-    'cpp-audit-lifecycle',
-  ]) assert.match(cpp, new RegExp(marker))
-  assert.match(cpp, /const auditCampaigns = computed\(\(\) =>/)
-  assert.match(cpp, /const selectedAuditTasks = computed\(\(\) =>/)
-  assert.match(cpp, /data\.tasks/)
-  assert.doesNotMatch(cpp, /CPP 操作时间分布|CPP 审计明细/)
 })
 
 test('CPP 审计页直接复用 B 站审计组件与样式，只替换为独立 CPP 数据源', () => {
@@ -321,26 +191,6 @@ test('CPP 控制台拒绝成功后删除任务记录，卡片不会在刷新后�
   assert.match(cppConsole, /action === 'reject'\) await api\.cppTaskDelete\(taskId\)/)
 })
 
-test('CPP 收益中心复用 B 站活动账本和代理订单下钻结构', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-
-  for (const marker of [
-    '活动收益账本',
-    '代理收益对比',
-    'Selected agent',
-    '按代理查看订单收益',
-    '订单明细',
-    'cpp-revenue-ledger',
-    'cpp-revenue-analytics-layout',
-    'cpp-revenue-reconciliation',
-    'order-search-hint',
-  ]) assert.match(cpp, new RegExp(marker))
-  assert.match(cpp, /const cppRevenueCampaigns = computed\(\(\) =>/)
-  assert.match(cpp, /task\.status !== 'success'/)
-  assert.match(cpp, /task\.owner_admin_name/)
-  assert.doesNotMatch(cpp, /CPP 活动收益对比|Selected campaign/)
-})
-
 test('CPP 收益页直接复用 B 站收益组件与样式，只替换为独立 CPP 订单和金额数据', () => {
   const app = source('src/App.vue')
   const cppRevenue = source('src/components/CppRevenueCenter.vue')
@@ -381,12 +231,10 @@ test('CPP 用户端保持 B 站同款窄屏画布并提供移动端断点', () =
   assert.match(css, /prefers-reduced-motion/)
 })
 
-test('CPP 两端根节点统一约束 SVG 为无填充轮廓，覆盖 scoped 和 v-html 图标', () => {
-  const admin = source('src/components/CppAdminPage.vue')
+test('CPP 账号页与用户端均使用轮廓图标', () => {
+  const directoryCss = source('src/styles/accountDirectory.css')
   const publicCss = source('src/cpp.css')
-  const outlineRule = /fill:none;stroke:currentColor;stroke-width:1\.9;stroke-linecap:round;stroke-linejoin:round/
-  assert.match(admin, /\.cpp-business-page:not\(\.account-page\) :deep\(svg\)/)
-  assert.match(admin, outlineRule)
+  assert.match(directoryCss, /svg[^{}]*\{[^}]*fill:\s*none;[^}]*stroke:\s*currentColor/)
   assert.match(source('src/components/CppPublicPortal.vue'), /class="catalog-ticket-icon"/)
   assert.match(publicCss, /\.catalog-ticket-icon svg\{[^}]*fill:none;stroke:currentColor/)
 })
@@ -394,55 +242,13 @@ test('CPP 两端根节点统一约束 SVG 为无填充轮廓，覆盖 scoped 和
 test('CPP 管理端字体、图标与组件密度使用 B 站同款视觉规格', () => {
   const cpp = source('src/components/CppAdminPage.vue')
   const pageHeader = source('src/components/PageHeader.vue')
-  assert.match(cpp, /:class="\[`cpp-\$\{pageKind\}-page`, \{ \'account-page\': pageKind === \'accounts\' \}\]"/)
+  assert.match(cpp, /class="cpp-business-page cpp-accounts-page account-page"/)
   assert.match(cpp, /\.cpp-business-page\{[^}]*font-size:14px;[^}]*line-height:1\.55/)
   assert.match(cpp, /<PageHeader/)
   assert.match(pageHeader, /\.page-header-actions :deep\(svg\) \{ width: 18px; height: 18px;/)
-  assert.match(cpp, /\.cpp-console-page \.campaign-scope-icon svg\{width:16px;height:16px/)
-  assert.match(cpp, /\.metric-icon\{width:36px;height:36px/)
-  assert.match(cpp, /\.metric-icon svg\{width:18px;height:18px/)
   assert.match(cpp, /\.icon-action\{width:32px;min-width:32px;height:32px;min-height:32px/)
   assert.match(cpp, /\.cpp-drawer \.drawer-close svg\{width:19px;height:19px\}/)
   assert.doesNotMatch(cpp, /[▤▷‹›×]/)
-})
-
-test('CPP 控制台顶部三块与 B 站使用同一结构和排版规格', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-
-  assert.match(cpp, /class="request-control-primary"/)
-  assert.match(cpp, /class="campaign-scope-icon"/)
-  assert.match(cpp, /class="campaign-scope-label"/)
-  assert.match(cpp, /id="cpp-campaign-scope-select"/)
-  assert.match(cpp, /selectedCampaign\?\.name \|\| '全部抢票活动'/)
-  assert.match(cpp, /allSaleWindowCount/)
-  assert.match(cpp, /\.cpp-console-page\{font-size:inherit\}/)
-  assert.match(cpp, /\.cpp-console-page \.request-control-card\{padding:0;overflow:hidden\}/)
-  assert.match(cpp, /\.cpp-console-page \.request-control-primary\{min-height:239px;display:grid;align-content:center;gap:8px;padding:14px\}/)
-  assert.match(cpp, /\.cpp-console-page \.campaign-scope-control :deep\(\.ui-select\)\{[^}]*font-size:11px;font-weight:720/)
-  assert.match(cpp, /\.cpp-console-page \.campaign-copy h2\{[^}]*font-size:clamp\(20px,2vw,28px\)/)
-  assert.match(cpp, /\.cpp-console-page \.task-view-grid b\{[^}]*font-variant-numeric:tabular-nums/)
-})
-
-test('CPP 控制台筛选和批量操作直接复用 B 站的结构与尺寸', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-
-  assert.match(cpp, /<span class="sr-only">搜索 CPP 申请<\/span>/)
-  assert.match(cpp, /class="instance-control-layout redesigned-control-layout"/)
-  assert.match(cpp, /class="instance-filter-bar instance-owner-filter"/)
-  assert.match(cpp, /class="instance-request-search"/)
-  assert.match(cpp, /class="instance-tools"/)
-  assert.match(
-    cpp,
-    /\.cpp-business-page \.sr-only\{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect\(0,0,0,0\);white-space:nowrap;border:0\}/,
-  )
-  assert.match(cpp, /\.cpp-console-page \.instance-request-search svg\{[^}]*width:18px;height:18px;[^}]*pointer-events:none/)
-  assert.match(cpp, /\.cpp-console-page \.instance-request-search input\{[^}]*min-height:44px;[^}]*padding:9px 8px 9px 38px;[^}]*border-radius:12px/)
-  assert.match(cpp, /\.cpp-console-page \.request-control-card \.instance-filter-bar\{grid-template-columns:minmax\(0,1fr\) 132px;gap:8px\}/)
-  assert.match(cpp, /\.cpp-console-page \.request-control-card \.instance-request-search input,[^}]*min-height:40px;font-size:12px/)
-  assert.match(cpp, /\.cpp-console-page \.redesigned-control-layout \.instance-tools\{[^}]*gap:16px/)
-  assert.match(cpp, /\.cpp-console-page \.console-bulk-btn\.release\{border-color:rgba\(169,70,117,\.17\)/)
-  assert.match(cpp, /@media\(max-width:700px\)\{\.cpp-console-page \.request-control-card \.instance-filter-bar\{grid-template-columns:1fr\}/)
-  assert.match(cpp, /\.cpp-console-page \.console-bulk-btn\{min-height:44px\}\}/)
 })
 
 test('CPP 用户端与 B 站共用字体配置', () => {
@@ -463,19 +269,12 @@ test('业务切换器跟随共用页面头部排列，外壳不再使用悬浮�
   assert.match(header, /grid-template-areas: "identity business actions"/)
 })
 
-test('CPP 五个管理页的中文标题与 B 站业务完全同源', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
-  const expectedMeta = [
-    "console: { eyebrow: 'Console / Live dispatch', title: '任务调度'",
-    "accounts: { eyebrow: 'Accounts', title: '账号管理'",
-    "audit: { eyebrow: 'Audit / Campaign review', title: '活动复盘'",
-    "revenue: { eyebrow: 'Revenue / Activity accounting', title: '收益看板'",
-    "management: { eyebrow: 'Administration', title: '管理中心'",
-  ]
-  for (const marker of expectedMeta) assert.ok(cpp.includes(marker), `缺少 B 站同款标题：${marker}`)
-  assert.match(cpp, /<PageHeader :title="pageMeta\.title"/)
+test('CPP 导航保留现有五个管理页的中文标题', () => {
+  const app = source('src/App.vue')
+  for (const title of ['任务调度', '账号管理', '活动复盘', '收益看板', '管理中心']) {
+    assert.ok(app.includes(`label: '${title}'`))
+  }
   assert.match(source('src/components/PageHeader.vue'), /font-size: 28px/)
-  assert.doesNotMatch(cpp, /eyebrow:\s*'CPP\s*\//)
 })
 
 test('CPP 管理系统直接复用 B 站管理组件并共享代理与闲鱼账号', () => {
@@ -485,7 +284,7 @@ test('CPP 管理系统直接复用 B 站管理组件并共享代理与闲鱼账�
   const orderGap = source('src/components/XianyuOrderGap.vue')
 
   assert.match(router, /path:\s*['"]\/management['"],\s*name:\s*['"]management['"],\s*component:\s*AdminManagement/)
-  assert.match(app, /business\.value === ['"]cpp['"].*route\.name !== ['"]management['"]/s)
+  assert.doesNotMatch(app, /route\.name === 'management'\) return Cpp/)
   assert.match(management, /api\.adminManagementUsers\(\)/)
   assert.match(management, /store\.managementXianyuSessions/)
   assert.match(management, /代理账号与层级/)

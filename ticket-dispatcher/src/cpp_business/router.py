@@ -9,15 +9,23 @@ import threading
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
+from contextlib import asynccontextmanager
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 
 from src.paths import CPP_DASHBOARD_DIST
+from src.public_auth_binding import grant_binding_cookie_name, request_grant_binding
 from .repository import CppRepository
 from .runtime import CppRuntimeError, CppTicketRuntime
 
-router = APIRouter(prefix="/cpp", tags=["cpp"])
+@asynccontextmanager
+async def _cpp_lifespan(_app):
+    repository.backfill_demand_keys()
+    yield
+
+
+router = APIRouter(prefix="/cpp", tags=["cpp"], lifespan=_cpp_lifespan)
 repository = CppRepository()
 runtime = CppTicketRuntime()
 for _restored_account in repository.accounts(None):
@@ -83,10 +91,74 @@ def _catalog_super_admin(request: Request) -> dict:
     return user
 
 
+def _activity_key(value) -> str:
+    # 旧 CPP 申请没有活动 ID，目录按完整活动名分组；有 ID 时始终只按 ID 匹配。
+    key = str(value or "").strip()
+    if not key or len(key) > 200 or key in {"all", "unassigned"}:
+        raise HTTPException(400, "CPP 活动标识无效")
+    return key
+
+
+def _activity_preview(key: str) -> tuple[dict, dict]:
+    from .activity_deletion import preview_for
+    scope = repository.activity_deletion_scope(key)
+    if not scope["tasks"] and not scope["catalog"]:
+        raise HTTPException(404, "CPP 活动不存在或已删除")
+    preview = preview_for(scope)
+    running_accounts = [account_id for account_id in scope["accounts"] if runtime.has_running_process(account_id)]
+    if running_accounts:
+        preview["can_delete"] = False
+        preview["blocked_tasks"] = sorted(set(preview["blocked_tasks"]) | {"正在执行的 CPP 进程"})
+    return scope, preview
+
+
+def _bilibili_marketplace_order_ids() -> set[str]:
+    from src import api as api_module
+    store = api_module.current_store()
+    if not store:
+        return set()
+    orders = store.marketplace_order_ids()
+    orders |= {str(task.get("xianyu_order_id") or (task.get("assign_body") or {}).get("xianyu_order_id") or "").strip() for task in api_module._public_task_snapshot()}
+    return orders - {""}
+
+
+@router.get("/admin/activities/{event_key:path}/deletion")
+def admin_activity_deletion_preview(event_key: str, request: Request):
+    _catalog_super_admin(request)
+    return _activity_preview(_activity_key(event_key))[1]
+
+
+@router.post("/admin/activities/{event_key:path}/delete")
+def admin_delete_activity(event_key: str, body: dict, request: Request):
+    user = _catalog_super_admin(request)
+    key = _activity_key(event_key)
+    from src.activity_deletion import ActivityChanged
+    from src.platform.xianyu import _repository
+    from src import api as api_module
+    with repository._lock, runtime._lock:
+        scope, preview = _activity_preview(key)
+        if not preview["can_delete"]:
+            raise HTTPException(409, "CPP 活动仍有执行中的任务或未释放的云服务器，请先停止任务并释放")
+        protected_orders = _bilibili_marketplace_order_ids()
+        try:
+            scope = repository.delete_activity_records(key, str(body.get("confirmation_token") or ""))
+        except ActivityChanged as exc:
+            raise HTTPException(409, str(exc)) from exc
+        order_ids = sorted(set(scope["marketplace_orders"]) - protected_orders)
+        if order_ids:
+            _repository().delete_activity_orders(order_ids)
+        runtime.clear_idle_output(scope["exclusive_accounts"])
+        repository.audit(int(user["id"]), str(user.get("username") or user["id"]), "activity_deleted", "activity", key, f"删除 CPP 活动信息，保留账号与购买人；申请 {scope['counts']['applications']} 条")
+        api_module._read_cache.invalidate()
+        if api_module._bus:
+            api_module._bus.publish({"type": "cpp_activity_deleted", "event_key": key})
+        return {"status": "ok", "event_key": key, "counts": scope["counts"], "task_ids": [task["task_id"] for task in scope["tasks"]], "accounts_preserved": True}
+
+
 def _public_grant(body: dict, request: Request) -> dict:
     from src.api import _admin_auth
     token = str(body.get("authorization_token") or "").strip()
-    binding = str(request.cookies.get(_CPP_BINDING_COOKIE) or "").strip()
+    binding = request_grant_binding(request.cookies, _CPP_BINDING_COOKIE, token)
     if not token or not binding:
         raise HTTPException(401, "CPP 授权已失效，请重新输入授权码")
     return _admin_auth.verify_client_grant(token, binding=binding)
@@ -183,7 +255,8 @@ def verify_authorization(body: dict, request: Request, response: Response):
     )
     forwarded_proto = str(request.headers.get("x-forwarded-proto") or "").lower()
     response.set_cookie(
-        _CPP_BINDING_COOKIE, binding, max_age=int(grant["expires_in"]), httponly=True,
+        grant_binding_cookie_name(_CPP_BINDING_COOKIE, grant["authorization_token"]),
+        binding, max_age=int(grant["expires_in"]), httponly=True,
         secure=request.url.scheme == "https" or forwarded_proto == "https",
         samesite="strict", path="/cpp/public/",
     )
@@ -706,6 +779,20 @@ def admin_task_action(
     user, task = _task_for_write(request, task_id)
     action = str(body.get("action") or "")
     actor = str(user.get("username") or user.get("id"))
+    from src.service_roles import split_enabled
+
+    cloud = task.get("cloud") or {}
+    if cloud.get("release_reason") == "job_success" and cloud.get("release_state") in {"pending", "retrying"}:
+        raise HTTPException(409, "成功订单正在自动释放云服务器，请稍后刷新")
+    if split_enabled() and action in {"approve", "start", "start_instance"}:
+        # 登录由网站处理，云服务按本次任务读取最新的账号状态。
+        account_id = task["account_id"]
+        account = repository.account(account_id)
+        if not account or not runtime.restore_account(
+            account_id, account["phone"], account.get("login_method") or "restored",
+            repository.account_session(account_id),
+        ):
+            raise HTTPException(409, "请先重新登录 CPP 账号")
     if action == "approve":
         updated = _start_task(task, actor)
     elif action == "reject":
@@ -814,7 +901,8 @@ def admin_account_logs(account_id: str, request: Request):
 
 
 @router.get("/admin/tasks/{task_id}/logs")
-def admin_task_logs(task_id: str, request: Request):
+def admin_task_logs(task_id: str, request: Request, limit: int = 300,
+                    after_id: int | None = None, before_id: int | None = None):
     """按 CPP 任务隔离日志；卡片日志不再读取同账号的其他任务。"""
     user = _admin(request)
     task = repository.task(task_id)
@@ -824,8 +912,14 @@ def admin_task_logs(task_id: str, request: Request):
     from src import api as api_module
 
     worker_id = str(task.get("worker_id") or "")
-    if api_module._bus and worker_id:
-        api_module._bus.mark_log_interest(worker_id, ttl=30)
+    if api_module._bus and worker_id and before_id is None:
+        api_module._bus.mark_log_interest(worker_id, ttl=45)
+    if (after_id is not None or before_id is not None) and (
+        worker_id or task.get("status") not in {"starting", "queued", "running"}
+    ):
+        return repository.task_log_page(
+            task_id, limit=limit, after_id=after_id, before_id=before_id,
+        )
     lines = repository.task_logs(task_id, limit=1000)
     if not worker_id and task.get("status") in {"starting", "queued", "running"}:
         lines += runtime.output(task["account_id"])
@@ -865,32 +959,32 @@ async def admin_worker_log_stream(websocket: WebSocket):
 
     disconnected = asyncio.Event()
 
-    async def watch_disconnect():
-        try:
-            while True:
-                await websocket.receive()
-        except Exception:
-            disconnected.set()
-
-    watcher = asyncio.create_task(watch_disconnect())
+    from src.log_pages import LogSubscription
+    subscription = LogSubscription(websocket)
+    watcher = asyncio.create_task(subscription.watch(disconnected))
     try:
         while not disconnected.is_set():
+            if subscription.targeted and not subscription.worker_id:
+                await asyncio.sleep(0.5)
+                continue
             events = await run_in_threadpool(bus.events_since, last_seq, 1000)
             if events:
                 last_seq = int(events[-1].get("seq") or last_seq)
             for event in events:
-                if event.get("type") != "worker_log":
+                if event.get("type") != "worker_log" or not subscription.accepts(event):
                     continue
                 task_id = str(event.get("task_id") or "")
                 if not task_id.startswith("cpp-task-"):
                     continue
-                task = repository.task(task_id)
+                task = await run_in_threadpool(repository.task, task_id)
                 if not task:
                     continue
                 if visible_owners is not None and int(task["owner_admin_id"]) not in visible_owners:
                     continue
                 await websocket.send_json({
                     "type": "cpp_worker_log",
+                    "event_uid": event.get("event_uid"),
+                    "line_ts": event.get("line_ts"),
                     "task_id": task_id,
                     "worker_id": str(event.get("worker_id") or task.get("worker_id") or ""),
                     "lines": list(event.get("lines") or []),

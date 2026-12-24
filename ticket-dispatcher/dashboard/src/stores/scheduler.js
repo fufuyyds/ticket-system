@@ -1,3 +1,4 @@
+import { appendLiveLogs, liveLogEntries } from '../logSnapshot.js'
 import { defineStore } from 'pinia'
 import { api, connectWs } from '../api'
 import { createRefreshCoordinator } from '../refreshCoordinator'
@@ -7,6 +8,7 @@ import { mergeAccountSummaryDetails } from '../accountSnapshot'
 import { applyAuditSnapshot, auditSnapshotSignature } from '../auditSnapshot'
 import { trackDataSync, summarizeDataSync, snapshotDataSync, restoreDataSync } from '../dataSync.js'
 import { cppPageDataPolicy, isPageDataFresh } from '../pageDataPolicy.js'
+import { mergeRevenuePrices } from '../revenueRefresh.js'
 
 const coreRefreshCoordinators = new WeakMap()
 const publicTaskRequests = new WeakMap()
@@ -141,6 +143,8 @@ export const useSchedulerStore = defineStore('scheduler', {
     auditWorkerEvents: [],
     auditOperations: [],
     // 收益金额与本人闲鱼登录态跨路由复用，避免每次进入收益中心重新闪空。
+    revenueRows: [],
+    revenueCursor: '',
     revenuePrices: [],
     revenueSession: { connected: false, account_name: '', verified_at: 0 },
     revenueLoaded: false,
@@ -248,6 +252,8 @@ export const useSchedulerStore = defineStore('scheduler', {
       this.navigationWarmStarted = false
       this.navigationFirstLoaded = false
       this.navigationWarmLoaded = false
+      this.revenueRows = []
+      this.revenueCursor = ''
       this.revenuePrices = []
       this.revenueSession = { connected: false, account_name: '', verified_at: 0 }
       this.revenueLoaded = false
@@ -300,7 +306,9 @@ export const useSchedulerStore = defineStore('scheduler', {
       }
 
       const revenue = snapshot.revenue || {}
-      if (revenue.loaded) {
+      if (revenue.loaded && revenue.cursor && Array.isArray(revenue.rows)) {
+        this.revenueRows = revenue.rows
+        this.revenueCursor = revenue.cursor
         this.revenuePrices = Array.isArray(revenue.prices) ? revenue.prices : []
         this.revenueSession = revenue.session || { connected: false, account_name: '', verified_at: 0 }
         this.revenueLoaded = true
@@ -340,7 +348,9 @@ export const useSchedulerStore = defineStore('scheduler', {
         ...(management.loaded ? { management: { hasData: true, updatedAt: management.updatedAt } } : {}),
         ...(cpp.loaded ? { cpp: { hasData: true, updatedAt: cpp.updatedAt } } : {}),
       }
-      this.dataSync = { ...this.dataSync, ...restoreDataSync(snapshot.sync || legacySync) }
+      const restoredSync = restoreDataSync(snapshot.sync || legacySync)
+      if (!this.revenueLoaded) delete restoredSync.revenue
+      this.dataSync = { ...this.dataSync, ...restoredSync }
       return true
     },
 
@@ -364,6 +374,8 @@ export const useSchedulerStore = defineStore('scheduler', {
         },
         revenue: {
           loaded: this.revenueLoaded,
+          rows: this.revenueRows,
+          cursor: this.revenueCursor,
           prices: this.revenuePrices,
           session: this.revenueSession,
           updatedAt: this.revenueUpdatedAt,
@@ -434,6 +446,12 @@ export const useSchedulerStore = defineStore('scheduler', {
       })
     },
 
+    async refreshAfterCppActivityDeletion() {
+      const pending = cppRequests.get(this)
+      if (pending) await pending.catch(() => {})
+      return this.refreshCpp({ force: true })
+    },
+
     async warmNavigation({ superAdmin = false, teamAccess = superAdmin, routeName = 'console' } = {}) {
       this.navigationWarmStarted = true
       const result = await navigationCoordinator(this).warm({ superAdmin, teamAccess, routeName })
@@ -470,12 +488,12 @@ export const useSchedulerStore = defineStore('scheduler', {
     },
 
     async _loadNavigationPartsNow(parts) {
-      const covered = [...new Set(parts.flatMap(part => part === 'revenue'
-        ? ['revenue', 'audit'] : part === 'management'
+      const covered = [...new Set(parts.flatMap(part => part === 'management'
           ? ['management', 'adminUsers', 'ticketCatalog'] : [part]))]
       const scope = this.dataSync
       return this.trackPageSync(covered, async () => {
-        const payload = await api.navigationBootstrap(parts)
+        const cursor = parts.includes('revenue') ? this.revenueCursor : undefined
+        const payload = await api.navigationBootstrap(parts, cursor)
         if (this.dataSync === scope) this.applyNavigationBootstrap(payload)
         return payload
       })
@@ -531,12 +549,26 @@ export const useSchedulerStore = defineStore('scheduler', {
         auditChanged = applyAuditSnapshot(this, parts.audit)
         this.auditLoaded = true
       }
-      if (parts.revenue) {
-        const audit = parts.revenue.audit || {}
-        applyAuditSnapshot(this, audit)
-        this.auditLoaded = true
-        this.revenueSession = parts.revenue.session || { connected: false, account_name: '', verified_at: 0 }
-        this.revenuePrices = Array.isArray(parts.revenue.orders) ? parts.revenue.orders : []
+      if (parts.revenue?.cursor) {
+        const revenue = parts.revenue
+        if (revenue.full) {
+          this.revenueRows = revenue.rows
+        } else if (revenue.rows.length || revenue.removed_rows.length) {
+          const rows = new Map(this.revenueRows.map(row => [row.job_id, row]))
+          for (const key of revenue.removed_rows) rows.delete(key)
+          for (const row of revenue.rows) rows.set(row.job_id, row)
+          this.revenueRows = [...rows.values()]
+        }
+        if (revenue.full || revenue.orders.length || revenue.removed_orders.length) {
+          const removed = new Set(revenue.removed_orders)
+          this.revenuePrices = mergeRevenuePrices(
+            this.revenuePrices.filter(price => !removed.has(price.order_id)),
+            revenue.orders,
+            { partial: !revenue.full },
+          )
+        }
+        this.revenueCursor = revenue.cursor
+        this.revenueSession = revenue.session || { connected: false, account_name: '', verified_at: 0 }
         this.revenueLoaded = true
         this.revenueUpdatedAt = Number(payload.generated_at || 0) * 1000 || Date.now()
       }
@@ -579,6 +611,20 @@ export const useSchedulerStore = defineStore('scheduler', {
       if (auditChanged || ['core', 'instances', 'revenue', 'management', 'adminUsers', 'ticketCatalog'].some(part => parts[part])) {
         this.persistBusinessSnapshot()
       }
+    },
+
+    async refreshAfterActivityDeletion(workerIds = []) {
+      for (const workerId of workerIds) delete this.workerLogs[workerId]
+      // 等待删除前发出的读取结束，再发起新读取，避免合并到旧请求后恢复旧活动。
+      await Promise.allSettled([accountDetailsRequests, publicTaskRequests, auditRequests, ticketCatalogRequests]
+        .map(requests => requests.get(this)).filter(Boolean))
+      await this.ensureNavigationParts(['revenue'], { force: false })
+      await Promise.all([
+        this.refreshAccountDetails(), this.refreshPublicTasks(), this.refreshAudit(),
+        this.refreshTicketCatalog({ force: true }), this.refreshAll(),
+        this.ensureNavigationParts(['revenue'], { force: true }),
+      ])
+      this.persistBusinessSnapshot()
     },
 
     refreshAll() {
@@ -635,7 +681,7 @@ export const useSchedulerStore = defineStore('scheduler', {
       return coalescedRequest(publicTaskRequests, this, async () => {
         const scope = this.dataSync
         try {
-          const response = await this.trackPageSync(['instances'], () => api.adminPublicTasks(1000))
+          const response = await this.trackPageSync(['instances'], () => api.adminPublicTasks(2000))
           if (this.dataSync !== scope) return this.publicTasks
           this.publicTasks = Array.isArray(response.tasks) ? response.tasks : []
           this.publicTasksLoaded = true
@@ -774,7 +820,7 @@ export const useSchedulerStore = defineStore('scheduler', {
     handleEvent(ev) {
       // worker_log：实时黑盒日志，单独进环形缓冲，不进通用事件流、不触发刷新
       if (ev.type === 'worker_log') {
-        this.appendLogs(ev.worker_id, (ev.lines || []).map(line => ({ ts: ev.ts, line })))
+        this.appendLogs(ev.worker_id, liveLogEntries(ev))
         return
       }
       this.events.push(ev)
@@ -798,7 +844,11 @@ export const useSchedulerStore = defineStore('scheduler', {
            'public_tasks_cloud_release_all'].includes(ev.type)) {
         this.refreshAll()
       }
-      if (ev.type === 'audit_cleared') {
+      if (ev.type === 'cpp_activity_deleted' && (this.cppLoaded || this.cppStarted)) {
+        this.refreshAfterCppActivityDeletion().catch(() => {})
+      } else if (ev.type === 'activity_deleted') {
+        this.refreshAfterActivityDeletion(ev.worker_ids || []).catch(() => {})
+      } else if (ev.type === 'audit_cleared') {
         this.applyAuditCleared(ev.metrics || {})
         this.refreshAudit()
         this.refreshAll()
@@ -809,11 +859,7 @@ export const useSchedulerStore = defineStore('scheduler', {
 
     appendLogs(workerId, entries) {
       if (!workerId || !entries.length) return
-      const buf = this.workerLogs[workerId] || []
-      buf.push(...entries)
-      // 与持久化日志接口上限一致，避免高频重试把成功后的尾部原文挤掉。
-      if (buf.length > 1000) buf.splice(0, buf.length - 1000)
-      this.workerLogs[workerId] = buf
+      this.workerLogs[workerId] = appendLiveLogs(this.workerLogs[workerId] || [], entries)
     },
   },
 })

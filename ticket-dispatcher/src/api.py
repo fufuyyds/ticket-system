@@ -5,7 +5,7 @@
   - 指派：POST /workers/{id}/assign 把配好的抢票单组成 Job 推给指定 worker
   - 控制：POST /workers/{id}/stop 终止 worker 当前在飞 Job
   - 状态：GET /workers 读 bus 心跳（含 last_result），实时
-后台只有一个 Collector 线程 drain result → 审计仓库。生产使用 PostgreSQL，
+拆分部署时由独立服务收集结果、写入日志和协调云资源。生产使用 PostgreSQL，
 SQLite 仅保留为开发/回滚兼容后端。WS 推 bus 事件 delta。
 """
 from __future__ import annotations
@@ -21,7 +21,7 @@ import secrets
 import shutil
 import threading
 import time
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
@@ -30,7 +30,8 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.gzip import GZipMiddleware
 
-from .bus import Bus, get_bus
+from .bus import Bus, get_bus, worker_heartbeats
+from .service_roles import new_store, split_enabled
 from .paths import (
     ACCOUNTS_PATH,
     DASHBOARD_ADMIN_ASSETS,
@@ -41,6 +42,7 @@ from .paths import (
     PUBLIC_SESSIONS_PATH,
     PUBLIC_TASKS_PATH,
     PUBLIC_TICKET_CATALOG_PATH,
+    SETTINGS_PATH,
     ROOT,
 )
 from .platform.ticket_catalog import (
@@ -52,6 +54,7 @@ from .platform.ticket_catalog import (
 )
 from .account_repository import AccountRepository
 from .admin_auth import AdminAuthService, create_auth_router
+from .public_auth_binding import grant_binding_cookie_name, request_grant_binding
 from .public_state_repository import (
     MAX_PUBLIC_TASKS,
     PublicSessionRepository,
@@ -81,6 +84,7 @@ ADMIN_AUDIT_DEFAULT_ROWS = 2000
 ADMIN_AUDIT_MAX_ROWS = 2000
 
 _read_cache = ReadSnapshotCache()
+_heartbeat_snapshots = ReadSnapshotCache(max_entries=16)
 _runtime_capacity = RuntimeCapacityPlan.for_current_host()
 
 
@@ -112,6 +116,7 @@ def _qr_data_url(text: str, box_size: int = 8) -> str:
 _bus: Optional[Bus] = None
 _store: Optional[Store] = None
 _collector = None
+_worker_config_stamp = None
 _worker_configs: dict = {}   # worker_id -> WorkerConfig
 _local_agents: dict = {}      # InMemoryBus 本地模式自动拉起的 WorkerAgent
 _deleted_workers: set[str] = set()
@@ -119,6 +124,7 @@ _cloud_activation_lock = threading.Lock()
 _cloud_activation_workers: set[str] = set()
 _cloud_release_lock = threading.Lock()
 _cloud_release_instances: set[str] = set()
+_cloud_release_retry_slots = threading.BoundedSemaphore(4)
 _cloud_power_lock = threading.Lock()
 _cloud_power_instances: set[str] = set()
 _cloud_reconcile_stop = threading.Event()
@@ -805,12 +811,10 @@ async def lifespan(app: FastAPI):
     to_thread.current_default_thread_limiter().total_tokens = _runtime_capacity.api_threads
     log.info("运行容量计划: %s", _runtime_capacity.as_dict())
     _bus = get_bus()
-    if postgres_enabled():
-        from .postgres_store import PostgresStore
-
-        _store = PostgresStore()
-    else:
-        _store = Store()
+    split = split_enabled()
+    if split and not getattr(_bus, "supports_durable_events", False):
+        raise RuntimeError("拆分部署需要共享 Redis")
+    _store = new_store()
     archived_applications = _store.record_applications(_public_task_snapshot())
     if archived_applications:
         log.info("已同步 %d 条抢票申请到审计库", sum(archived_applications))
@@ -839,19 +843,21 @@ async def lifespan(app: FastAPI):
     # result from an earlier process and make released tasks visible again.
     _normalize_released_public_tasks()
 
-    from .collector import Collector
-    from .notify import Notifier
-    _collector = Collector(
-        bus=_bus,
-        store=_store,
-        notifier=Notifier(config_resolver=_push_config_for_owner),
-    )
-    collector_thread = threading.Thread(
-        target=_collector.start,
-        daemon=True,
-        name="collector",
-    )
-    collector_thread.start()
+    _collector = None
+    if not split:
+        from .collector import Collector
+        from .notify import Notifier
+        _collector = Collector(
+            bus=_bus,
+            store=_store,
+            notifier=Notifier(config_resolver=_push_config_for_owner),
+        )
+        collector_thread = threading.Thread(
+            target=_collector.start,
+            daemon=True,
+            name="collector",
+        )
+        collector_thread.start()
 
     # InMemoryBus（单进程模式）下为每个配置的 worker 起一个 WorkerAgent，否则派发的 Job 无人消费
     from .bus import InMemoryBus
@@ -859,14 +865,19 @@ async def lifespan(app: FastAPI):
         for w in _worker_configs.values():
             _start_local_worker(w)
 
-    _resume_pending_cloud_operations()
-    _start_cloud_activation_reconciler()
-    from .cloud import prewarm_local_source_archives
-    prewarm_local_source_archives()
+    if not split:
+        _resume_pending_cloud_operations()
+        _start_cloud_activation_reconciler()
+    else:
+        log.info("网站独立运行，结果、日志、云资源协调由独立服务负责")
+    if not split:
+        from .cloud import prewarm_local_source_archives
+        prewarm_local_source_archives()
 
     yield
 
-    _stop_cloud_activation_reconciler()
+    if not split:
+        _stop_cloud_activation_reconciler()
     if _collector:
         _collector.stop()
         collector_thread.join(timeout=5)
@@ -1214,7 +1225,7 @@ def _public_authorization(
         raise HTTPException(401, "请先输入并验证授权码")
     binding = ""
     if request is not None:
-        binding = str(request.cookies.get(_PUBLIC_AUTH_BINDING_COOKIE) or "").strip()
+        binding = request_grant_binding(request.cookies, _PUBLIC_AUTH_BINDING_COOKIE, token)
         if not binding:
             raise HTTPException(401, "授权已失效，请重新输入授权码")
     return _admin_auth.verify_client_grant(token, binding=binding)
@@ -1312,11 +1323,21 @@ _original_lifespan = lifespan
 
 @asynccontextmanager
 async def _lifespan_with_routers(application: FastAPI):
+    mounted = getattr(application.state, "platform_routers", [])
     for r in _pending_routers:
-        application.include_router(r)
-        log.info("已挂载扩展路由: prefix=%s", getattr(r, 'prefix', '?'))
+        if r not in mounted:
+            # include_router 会合并 lifespan，但此时应用已进入启动流程；由下方显式管理。
+            previous_context = application.router.lifespan_context
+            application.include_router(r)
+            application.router.lifespan_context = previous_context
+            mounted.append(r)
+            log.info("已挂载扩展路由: prefix=%s", getattr(r, 'prefix', '?'))
+    application.state.platform_routers = mounted
     _install_dashboard_routes(application)
-    async with _original_lifespan(application) as ctx:
+    async with AsyncExitStack() as stack:
+        ctx = await stack.enter_async_context(_original_lifespan(application))
+        for r in mounted:
+            await stack.enter_async_context(r.lifespan_context(application))
         yield ctx
 
 
@@ -1447,7 +1468,7 @@ def public_verify_authorization(
     )
     forwarded_proto = str(request.headers.get("x-forwarded-proto") or "").lower()
     response.set_cookie(
-        _PUBLIC_AUTH_BINDING_COOKIE,
+        grant_binding_cookie_name(_PUBLIC_AUTH_BINDING_COOKIE, grant["authorization_token"]),
         binding,
         max_age=int(grant["expires_in"]),
         httponly=True,
@@ -2090,12 +2111,35 @@ def public_sms_send(body: dict, request: Request = None):
                 follow_redirects=False,
                 headers=_BILIBILI_LOGIN_HEADERS,
             ) as client:
-                payload = client.post(
+                response = client.post(
                     "https://passport.bilibili.com/x/passport-login/web/sms/send",
                     data=form,
-                ).json()
+                )
     except Exception as exc:  # noqa: BLE001
         log.warning("请求 B 站发送短信失败: %s", exc)
+        raise HTTPException(502, "B 站短信服务暂时不可用，请稍后重试") from None
+    try:
+        payload = response.json()
+    except ValueError:
+        # 只记录诊断元数据和固定分类，避免将用户手机号、验证码或上游响应正文写入日志。
+        content_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+        if content_type not in {"text/html", "text/plain", "application/json", "application/xml", "text/xml", "application/octet-stream"}:
+            content_type = "other" if content_type else "missing"
+        prefix = response.content[:8192].lstrip().lower()
+        body_kind = "empty" if not response.content.strip() else (
+            "html" if content_type == "text/html" or prefix.startswith((b"<!doctype html", b"<html")) else "other"
+        )
+        marker = "unknown"
+        if any(term in prefix for term in (b"too many requests", "请求过于频繁".encode())):
+            marker = "rate_limit"
+        elif any(term in prefix for term in (b"access denied", b"request blocked", b"forbidden", "访问被拒绝".encode())):
+            marker = "access_denied"
+        elif any(term in prefix for term in (b"bad gateway", b"service unavailable", b"gateway timeout")):
+            marker = "gateway_error"
+        log.warning(
+            "B 站短信上游响应不是 JSON: status=%d content_type=%s bytes=%d body_kind=%s marker=%s",
+            response.status_code, content_type, len(response.content), body_kind, marker,
+        )
         raise HTTPException(502, "B 站短信服务暂时不可用，请稍后重试") from None
     if payload.get("code") != 0:
         return {
@@ -2383,7 +2427,6 @@ def _public_task_signature(account_id: str, body: dict, project_id: int, screen_
 def _find_active_public_task(signature: str) -> Optional[dict]:
     if not signature:
         return None
-    workers = list_workers() if _bus else {}
     candidates = (
         PublicTaskRepository(PUBLIC_TASKS_PATH).active_signature(
             signature,
@@ -2392,12 +2435,13 @@ def _find_active_public_task(signature: str) -> Optional[dict]:
         if postgres_enabled()
         else reversed(_public_task_snapshot())
     )
-    for task in candidates:
-        if (
-            task.get("signature") != signature
-            or task.get("status", "queued") not in ACTIVE_PUBLIC_TASK_STATUSES
-        ):
-            continue
+    active = [
+        task for task in candidates
+        if task.get("signature") == signature
+        and task.get("status", "queued") in ACTIVE_PUBLIC_TASK_STATUSES
+    ]
+    workers = _public_task_worker_snapshot(active) if _bus else {}
+    for task in active:
         worker_id = task.get("worker_id", "")
         if not worker_id:
             return task
@@ -2571,22 +2615,14 @@ def _public_task_account_phone(
 
 
 def _public_bound_phone_matches(bound_phone: str, phone: str) -> bool:
-    """完整手机号精确匹配；扫码登录的脱敏号码匹配其所有可见数字。"""
+    """手机号查找只接受完整的绑定号码。扫码留下的脱敏号码需通过登录账号查找。"""
     candidate = str(phone or "").strip()
     bound = re.sub(r"\s", "", str(bound_phone or ""))
     if bound.startswith("+86"):
         bound = bound[3:]
     elif bound.startswith("86") and len(bound) == 13:
         bound = bound[2:]
-    if not re.fullmatch(r"1[3-9]\d{9}", candidate):
-        return False
-    if re.fullmatch(r"1[3-9]\d{9}", bound):
-        return candidate == bound
-    if len(bound) != 11 or "*" not in bound:
-        return False
-    if not re.fullmatch(r"1[3-9]\d[\d*]{8}", bound):
-        return False
-    return all(saved == "*" or saved == actual for saved, actual in zip(bound, candidate))
+    return bool(re.fullmatch(r"1[3-9]\d{9}", bound) and candidate == bound)
 
 
 def _public_task_matches_phone(
@@ -2694,7 +2730,7 @@ def _replacement_cloud_worker_id(task_id: str) -> str:
 def _wait_for_worker_online(worker_id: str, timeout: float) -> Optional[dict]:
     deadline = time.time() + max(0, timeout)
     while time.time() <= deadline:
-        worker = list_workers().get(worker_id)
+        worker = _public_task_worker_snapshot([{"worker_id": worker_id}]).get(worker_id)
         if worker and worker.get("status") != "offline":
             return worker
         time.sleep(2)
@@ -2739,7 +2775,7 @@ def _dispatch_ready_public_task(task_id: str, worker_id: str) -> Optional[dict]:
     target = _find_public_task(task_id)
     if not _task_allows_cloud_activation(target, worker_id):
         return None
-    worker = list_workers().get(worker_id)
+    worker = _public_task_worker_snapshot([target]).get(worker_id)
     if not worker or worker.get("status") == "offline":
         return None
     target["status"] = "dispatching"
@@ -2855,18 +2891,13 @@ def _normalize_released_public_tasks(now: float | None = None) -> int:
 
 
 def _resume_pending_cloud_operations() -> None:
-    """API 重启后恢复删机任务；云创建和上线派发由各自后台循环恢复。"""
+    """API 重启后恢复停机任务，待释放队列由后台循环继续处理。"""
     try:
         for target in _public_task_snapshot():
             cloud = target.get("cloud") or {}
             instance_id = str(cloud.get("instance_id") or "")
-            if cloud.get("release_requested_at") and not cloud.get("released_at") and instance_id:
-                _schedule_cloud_instance_release(
-                    str(target.get("task_id") or ""),
-                    instance_id,
-                    reason=str(cloud.get("release_reason") or "manual"),
-                )
-            elif target.get("status") == "instance_stopping" and instance_id:
+            if (target.get("status") == "instance_stopping" and instance_id
+                    and not cloud.get("release_requested_at")):
                 _schedule_cloud_instance_stop(
                     str(target.get("task_id") or ""),
                     instance_id,
@@ -2934,11 +2965,16 @@ def _queue_worker_boot_replacement(
 def _reconcile_cloud_activations_once(now: float | None = None) -> int:
     """用一个轻量扫描代替每台 ECS 一个等待线程。"""
     current = float(now if now is not None else time.time())
-    workers = list_workers()
     changed = 0
     repository = PublicTaskRepository(PUBLIC_TASKS_PATH)
-    for snapshot in repository.snapshot():
-        if snapshot.get("status") not in {"worker_booting", "instance_starting"}:
+    statuses = {"worker_booting", "instance_starting"}
+    starting = (
+        repository.list_tasks(statuses=statuses) if postgres_enabled()
+        else [task for task in repository.snapshot() if task.get("status") in statuses]
+    )
+    workers = _public_task_worker_snapshot(starting)
+    for snapshot in starting:
+        if (snapshot.get("cloud") or {}).get("release_requested_at"):
             continue
         if snapshot.get("job_id"):
             continue
@@ -2946,6 +2982,9 @@ def _reconcile_cloud_activations_once(now: float | None = None) -> int:
         worker_id = str(snapshot.get("worker_id") or "")
         if not task_id or not worker_id:
             continue
+        with _cloud_activation_lock:
+            if worker_id in _cloud_activation_workers:
+                continue
         worker = workers.get(worker_id)
         if worker and worker.get("status") != "offline":
             try:
@@ -2997,6 +3036,16 @@ def _start_cloud_activation_reconciler() -> None:
 
     def run() -> None:
         while not _cloud_reconcile_stop.wait(2.0):
+            try:
+                _reconcile_cloud_releases_once()
+            except Exception as exc:  # noqa: BLE001
+                log.error("恢复待释放云任务失败: %s", type(exc).__name__)
+            try:
+                from .cpp_business.cloud_execution import reconcile_success_releases
+                from .cpp_business.router import repository as cpp_repository
+                reconcile_success_releases(cpp_repository)
+            except Exception as exc:
+                log.error("恢复 CPP 待释放实例失败: %s", type(exc).__name__)
             try:
                 _reconcile_cloud_activations_once()
             except Exception as exc:  # noqa: BLE001
@@ -3294,6 +3343,10 @@ def _record_admin_result(task: dict, reason: str, detail: str) -> None:
         reason=reason,
         detail=detail,
     )
+    if split_enabled() and _bus:
+        # 人工终止与 Worker 回执经同一结果服务判重，防止覆盖已确认的订单。
+        _bus.push_result(result)
+        return
     if _store and not _store.record_result(result):
         if _bus:
             _bus.push_result(result)
@@ -3458,7 +3511,7 @@ def public_submit_task(body: dict):
     return {"status": "ok", "created": True, "updated": False, "message": "申请已提交，等待审核", "task": record}
 
 
-def _public_task_worker_snapshot(tasks: list[dict]) -> dict[str, dict]:
+def _public_task_worker_snapshot(tasks: list[dict], *, cached: bool = False) -> dict[str, dict]:
     """只读取这些公开任务所需的心跳，避免调用管理端 worker 全量聚合。"""
     worker_ids = {
         str(task.get("worker_id") or "")
@@ -3467,10 +3520,30 @@ def _public_task_worker_snapshot(tasks: list[dict]) -> dict[str, dict]:
     }
     if not worker_ids:
         return {}
+    if split_enabled():
+        # 网站、日志和云进程都可能读取声明，账号归属变更后不能沿用旧副本。
+        global _worker_config_stamp
+        try:
+            stat = os.stat(SETTINGS_PATH)
+            stamp = (stat.st_ino, stat.st_mtime_ns)
+        except FileNotFoundError:
+            stamp = ()
+        if stamp != _worker_config_stamp:
+            _reload_worker_configs()
+            _worker_config_stamp = stamp
+    # 只合并页面对同一组节点的读取。审批、派发、释放等操作必须拿最新心跳。
+    if cached:
+        heartbeats = _heartbeat_snapshots.get(
+            ("task_heartbeats", id(_bus), frozenset(worker_ids)),
+            lambda: worker_heartbeats(_bus, worker_ids),
+            ttl=0.5,
+        )
+    else:
+        heartbeats = worker_heartbeats(_bus, worker_ids)
     # CPP 云 Worker 由 CPP 专用控制台和数据库管理，绝不投影进 B 站 Worker 列表。
     live = {
         worker_id: worker
-        for worker_id, worker in ((_bus.list_workers() if _bus else {}) or {}).items()
+        for worker_id, worker in heartbeats.items()
         if str((worker or {}).get("program") or "").lower() != "cppticket"
         and not str(worker_id).startswith("cpp-cloud-")
     }
@@ -3498,7 +3571,9 @@ def _public_task_worker_snapshot(tasks: list[dict]) -> dict[str, dict]:
     return workers
 
 
-def _decorate_public_tasks(tasks: list[dict]) -> list[dict]:
+def _decorate_public_tasks(tasks: list[dict], *, cached_heartbeats: bool = False) -> list[dict]:
+    from .booking_demand import booking_demand_key
+
     results = {}
     if _store:
         recent_results = _read_cache.get(
@@ -3508,10 +3583,11 @@ def _decorate_public_tasks(tasks: list[dict]) -> list[dict]:
         )
         for result in recent_results:
             results[result.get("job_id")] = result
-    workers_by_id = _public_task_worker_snapshot(tasks)
+    workers_by_id = _public_task_worker_snapshot(tasks, cached=cached_heartbeats)
     out = []
     for task in tasks:
         item = dict(task)
+        item["demand_key"] = booking_demand_key(task)
         item["program"] = _task_program(item)
         result = results.get(task.get("job_id"))
         worker = workers_by_id.get(task.get("worker_id"))
@@ -3592,11 +3668,18 @@ def public_my_tasks(body: dict):
     tasks = PublicTaskRepository(PUBLIC_TASKS_PATH).account_tasks(
         sess["account_id"]
     )
-    return {"tasks": _decorate_public_tasks(tasks)}
+    return {"tasks": _decorate_public_tasks(tasks, cached_heartbeats=True)}
 
 
 def public_query_task(body: dict):
     phone = str(body.get("phone") or "").strip()
+    token = str(body.get("token") or "").strip()
+    if token:
+        session = _public_session(token)
+        matches = PublicTaskRepository(PUBLIC_TASKS_PATH).account_tasks(session["account_id"])
+        matches = [task for task in matches if task.get("status") not in TERMINAL_PUBLIC_TASK_STATUSES]
+        matches.sort(key=lambda item: item.get("updated_at") or item.get("created_at") or 0, reverse=True)
+        return {"tasks": [_public_task_public_view(t) for t in _decorate_public_tasks(matches[:10])]}
     if not (phone.isdigit() and len(phone) == 11):
         raise HTTPException(400, "请输入 11 位完整手机号")
     if postgres_enabled():
@@ -3624,18 +3707,23 @@ def public_query_task(body: dict):
 
 def public_update_task(body: dict, request: Request = None):
     owner = _public_authorization(body, request)
+    token = str(body.get("token") or "").strip()
     phone = str(body.get("phone") or "").strip()
     task_id = str(body.get("task_id") or "").strip()
-    if not (phone.isdigit() and len(phone) == 11):
+    if not token and not (phone.isdigit() and len(phone) == 11):
         raise HTTPException(400, "请输入 11 位完整手机号")
     if not task_id:
         raise HTTPException(400, "缺少 task_id")
     target = _find_public_task(task_id)
     if _public_task_account_owner_id(target) != int(owner["id"]):
         raise HTTPException(404, "抢票申请不存在")
+    if token:
+        session = _public_session(token)
+        if _canonical_account_id(str(target.get("account_id") or "")) != _canonical_account_id(session["account_id"]):
+            raise HTTPException(404, "抢票申请不存在")
     if target.get("status") in TERMINAL_PUBLIC_TASK_STATUSES:
         raise HTTPException(409, "该抢票申请已终止，请重新提交")
-    if not _public_task_matches_phone(target, phone):
+    if not token and not _public_task_matches_phone(target, phone):
         raise HTTPException(403, "手机号与抢票申请不匹配")
     xianyu_order_id = str(body.get("xianyu_order_id") or target.get("xianyu_order_id") or "").strip()
     if not xianyu_order_id:
@@ -3646,6 +3734,8 @@ def public_update_task(body: dict, request: Request = None):
         _normalize_ticket_program(assign_body.get("program")),
     )
     buyer_snapshot = [] if assign_body["id_bind"] == 0 else _public_task_buyers_snapshot(target.get("account_id", ""), assign_body.get("buyer_ids") or [])
+    if token:
+        phone = str(target.get("query_phone") or "").strip()
     account_phone = _public_task_account_phone(target) or phone
     signature = _public_task_signature(
         target.get("account_id", ""),
@@ -3702,7 +3792,7 @@ def public_update_task(body: dict, request: Request = None):
         if _bus:
             _bus.publish({"type": "public_task_updated", "task_id": task_id, "pending_review": True})
         return {"status": "ok", "message": "申请已更新，等待审核", "task": _public_task_public_view(updated)}
-    worker = list_workers().get(worker_id)
+    worker = _public_task_worker_snapshot([target]).get(worker_id)
     if not worker or worker.get("status") == "offline":
         target["status"] = "terminated"
         target["reason"] = "worker_deleted"
@@ -3831,9 +3921,24 @@ def admin_public_tasks(request: Request = None, limit: int = MAX_PUBLIC_TASKS):
             if t.get("status", "queued") in keep_statuses and _visible_task(t, user)
         ][-(limit * 3):]
         tasks.reverse()
-    decorated = _decorate_public_tasks(tasks)
+    decorated = _decorate_public_tasks(tasks, cached_heartbeats=True)
     visible = [t for t in decorated if t.get("status", "queued") in keep_statuses]
     return {"tasks": _decorate_owners(visible[:limit], user)}
+
+
+@app.get("/admin/archived-public-successes")
+def admin_archived_public_successes(request: Request):
+    """只读卡片补充接口，不改变运行表或实时实例接口的返回内容。"""
+    user = _request_admin(request)
+    if not _store:
+        return {"tasks": []}
+
+    def load():
+        runtime_ids = PublicTaskRepository(PUBLIC_TASKS_PATH).task_ids()
+        cards = _store.get_archived_success_cards(_visible_owner_ids_for(user), runtime_ids, limit=MAX_PUBLIC_TASKS)
+        return {"tasks": _scope_history_rows(cards, user)}
+
+    return _read_cache.get(("archived_public_successes", id(_store), _read_scope_key(user)), load, ttl=90)
 
 
 @app.post("/admin/public-tasks/manual")
@@ -4063,7 +4168,7 @@ def admin_approve_public_task(task_id: str, request: Request = None, body: dict 
     if target.get("status") in {"provision_queued", "provisioning", "worker_booting", "dispatching"}:
         cloud = target.get("cloud") or {}
         worker_id = str(target.get("worker_id") or "")
-        if cloud.get("instance_id") and worker_id:
+        if not split_enabled() and cloud.get("instance_id") and worker_id:
             from .cloud import AliyunConfig
 
             _schedule_public_task_dispatch(
@@ -4112,7 +4217,7 @@ def admin_approve_public_task(task_id: str, request: Request = None, body: dict 
         latest = repository.find_task(task_id) or target
         latest_cloud = latest.get("cloud") or {}
         latest_worker_id = str(latest.get("worker_id") or "")
-        if latest_cloud.get("instance_id") and latest_worker_id:
+        if not split_enabled() and latest_cloud.get("instance_id") and latest_worker_id:
             from .cloud import AliyunConfig
 
             _schedule_public_task_dispatch(
@@ -4349,7 +4454,7 @@ def _schedule_cloud_instance_release(
         return
 
     def _runner() -> None:
-        from .cloud import AliyunEcsClient, delete_redis_firewall_for_ip
+        from .cloud import AliyunEcsClient
 
         deadline = time.time() + max(5.0, timeout)
         client = AliyunEcsClient()
@@ -4405,35 +4510,18 @@ def _schedule_cloud_instance_release(
                 log.error("后台释放云 ECS 超时: task=%s instance=%s error=%s", task_id, instance_id, last_error)
                 return
 
-            public_ip = str(cloud.get("public_ip") or "")
-            if public_ip and not cloud.get("redis_firewall_deleted_at"):
-                cloud["redis_firewall_delete"] = delete_redis_firewall_for_ip(public_ip)
-                cloud["redis_firewall_deleted_at"] = time.time()
-            cloud.update({
-                "released_at": time.time(),
-                "release_reason": reason,
-                "release_response": response,
-                "release_state": "released",
-            })
-            cloud.pop("release_error", None)
-            cloud.pop("release_error_at", None)
-            target["cloud"] = cloud
-            target["updated_at"] = time.time()
-            _upsert_public_task(target)
-            if _bus:
-                _bus.publish({
-                    "type": "public_task_cloud_released",
-                    "task_id": task_id,
-                    "worker_id": target.get("worker_id", ""),
-                    "instance_id": instance_id,
-                })
+            _mark_cloud_instance_released(task_id, instance_id, reason=reason, response=response)
             log.info("后台释放云 ECS 完成: task=%s instance=%s", task_id, instance_id)
         finally:
             with _cloud_release_lock:
                 _cloud_release_instances.discard(instance_id)
+            _cloud_release_retry_slots.release()
 
     with _cloud_release_lock:
         if instance_id in _cloud_release_instances:
+            return
+        if not _cloud_release_retry_slots.acquire(blocking=False):
+            # 释放意图已经保存，留给下一轮协调器处理。
             return
         _cloud_release_instances.add(instance_id)
     threading.Thread(target=_runner, name=f"cloud-release-{instance_id}", daemon=True).start()
@@ -4446,7 +4534,7 @@ def _mark_cloud_instance_released(
     reason: str,
     response: dict,
 ) -> None:
-    """把阿里云批量删除结果合并回任务，并清理 Redis 防火墙。"""
+    """把阿里云删除结果合并回任务，并清理 Redis 防火墙。"""
     from .cloud import delete_redis_firewall_for_ip
 
     target = _find_public_task(task_id)
@@ -4457,17 +4545,27 @@ def _mark_cloud_instance_released(
     if public_ip and not cloud.get("redis_firewall_deleted_at"):
         cloud["redis_firewall_delete"] = delete_redis_firewall_for_ip(public_ip)
         cloud["redis_firewall_deleted_at"] = time.time()
-    cloud.update({
-        "released_at": time.time(),
-        "release_reason": reason,
-        "release_response": response,
-        "release_state": "released",
-    })
-    cloud.pop("release_error", None)
-    cloud.pop("release_error_at", None)
-    target["cloud"] = cloud
-    target["updated_at"] = time.time()
-    _upsert_public_task(target)
+    def mark_released(current: dict) -> bool:
+        # 清理防火墙期间可能收到订单回执，只合并本实例的释放字段。
+        live = current.get("cloud") or {}
+        if live.get("instance_id") != instance_id or live.get("released_at"):
+            return False
+        for key in ("redis_firewall_delete", "redis_firewall_deleted_at"):
+            if key in cloud:
+                live[key] = cloud[key]
+        live.update(released_at=time.time(), release_reason=reason,
+                    release_response=response, release_state="released")
+        live.pop("release_error", None)
+        live.pop("release_error_at", None)
+        current["updated_at"] = time.time()
+        target.update(current)
+        return True
+
+    if not PublicTaskRepository(PUBLIC_TASKS_PATH).mutate_task(task_id, mark_released):
+        return
+    archive = getattr(_store, "record_application", None)
+    if callable(archive):
+        archive(target)
     if _bus:
         _bus.publish({
             "type": "public_task_cloud_released",
@@ -4475,6 +4573,19 @@ def _mark_cloud_instance_released(
             "worker_id": target.get("worker_id", ""),
             "instance_id": instance_id,
         })
+    if reason == "job_success":
+        if _bus:
+            _bus.publish({
+                "type": "cloud_instance_released", "job_id": target.get("job_id", ""),
+                "worker_id": target.get("worker_id", ""), "instance_id": instance_id,
+                "reason": reason,
+            })
+        if _store:
+            _store.record_operation(
+                "cloud_instance_released", label=target.get("label") or task_id,
+                task_id=task_id, worker_id=target.get("worker_id", ""),
+                owner_admin_id=_task_owner_id(target), detail=f"成功后自动释放 {instance_id}",
+            )
 
 
 def _schedule_cloud_instances_release_batch(
@@ -4586,6 +4697,7 @@ def _request_public_task_cloud_release(
     request: Request | None = None,
     *,
     schedule_release: bool = True,
+    reload_workers: bool = True,
 ) -> dict:
     """终止任务并标记释放；批量路径可延后合并调用阿里云。"""
     target = _find_public_task(task_id)
@@ -4596,13 +4708,16 @@ def _request_public_task_cloud_release(
         raise HTTPException(400, "该任务没有绑定阿里云实例")
     if cloud.get("released_at"):
         return {"status": "ok", "message": "云实例已释放", "task": target}
+    if cloud.get("release_reason") == "job_success" and cloud.get("release_state") in {"pending", "retrying"}:
+        return {"status": "ok", "message": "成功订单正在自动释放云实例", "task": target,
+                "release_pending": True}
     was_terminal = target.get("status") in TERMINAL_PUBLIC_TASK_STATUSES
     from .config import delete_worker_decl
     from .models import ControlSignal
 
     worker_id = target.get("worker_id", "")
     job_id = str(target.get("job_id") or "")
-    worker = list_workers().get(worker_id) if worker_id else None
+    worker = _public_task_worker_snapshot([target]).get(worker_id) if worker_id else None
     if (
         _store
         and job_id
@@ -4653,7 +4768,8 @@ def _request_public_task_cloud_release(
     if worker_id:
         _deleted_workers.add(worker_id)
         delete_worker_decl(worker_id)
-        _reload_worker_configs()
+        if reload_workers:
+            _reload_worker_configs()
     if schedule_release:
         _schedule_cloud_instance_release(task_id, instance_id, reason="manual")
     _record_admin_operation(
@@ -4689,46 +4805,71 @@ def admin_release_all_public_task_clouds(
         if len(raw_task_ids) > 1000:
             raise HTTPException(400, "一次最多释放 1000 个任务")
         task_id_scope = {str(task_id) for task_id in raw_task_ids if str(task_id)}
-    candidates = [
-        (
-            str(task.get("task_id") or ""),
-            str((task.get("cloud") or {}).get("instance_id") or ""),
-        )
-        for task in _public_task_snapshot()
-        if _visible_task(task, _request_admin(request))
-        and (task_id_scope is None or str(task.get("task_id") or "") in task_id_scope)
-        and (task.get("cloud") or {}).get("instance_id")
-        and not (task.get("cloud") or {}).get("released_at")
-    ]
-    released = 0
-    failures = []
-    releasable_instances = []
-    for task_id, instance_id in candidates:
-        try:
-            _request_public_task_cloud_release(
-                task_id,
-                request,
-                schedule_release=False,
-            )
-            released += 1
-            releasable_instances.append((task_id, instance_id))
-        except Exception as exc:  # noqa: BLE001
-            failures.append({"task_id": task_id, "error": str(exc)})
-    _schedule_cloud_instances_release_batch(releasable_instances, reason="manual")
-    if _bus:
-        _bus.publish({
-            "type": "public_tasks_cloud_release_all",
-            "requested": len(candidates),
-            "released": released,
-            "failed": len(failures),
-        })
+    user = _request_admin(request)
+    queued = already_pending = 0
+    now = time.time()
+    if task_id_scope is None:
+        task_id_scope = {str(row["task_id"]) for row in _public_task_snapshot() if row.get("task_id")}
+
+    def enqueue(task: dict) -> bool:
+        nonlocal queued, already_pending
+        cloud = dict(task.get("cloud") or {})
+        if not _visible_task(task, user) or not cloud.get("instance_id") or cloud.get("released_at"):
+            return False
+        if cloud.get("release_requested_at") and cloud.get("release_state") != "failed":
+            already_pending += 1
+            return False
+        cloud.update({"release_requested_at": now, "release_state": "queued", "release_reason": "manual"})
+        cloud.pop("release_error", None)
+        cloud.pop("release_error_at", None)
+        task.update({"cloud": cloud, "updated_at": now})
+        queued += 1
+        return True
+
+    PublicTaskRepository(PUBLIC_TASKS_PATH).mutate_tasks(task_id_scope, enqueue)
     return {
-        "status": "ok" if not failures else "partial",
-        "requested": len(candidates),
-        "released": released,
-        "failed": len(failures),
-        "failures": failures,
+        "status": "accepted", "requested": queued + already_pending, "queued": queued,
+        "already_pending": already_pending, "released": 0, "failed": 0,
     }
+
+
+def _reconcile_cloud_releases_once() -> None:
+    """从持久化任务恢复释放操作，每轮只领取当前有处理容量的实例。"""
+    with _cloud_release_lock:
+        in_flight = set(_cloud_release_instances)
+    capacity = 50 - len(in_flight)
+    if capacity <= 0:
+        return
+    by_reason: dict[str, list[tuple[str, str]]] = {}
+    prepared = False
+    repository = PublicTaskRepository(PUBLIC_TASKS_PATH)
+    for task in repository.pending_cloud_releases(capacity, in_flight):
+        if capacity <= 0:
+            break
+        task_id = str(task.get("task_id") or "")
+        cloud = task.get("cloud") or {}
+        instance_id = str(cloud.get("instance_id") or "")
+        state = cloud.get("release_state")
+        if (not task_id or not instance_id or not cloud.get("release_requested_at")
+                or cloud.get("released_at") or state == "failed" or instance_id in in_flight):
+            continue
+        reason = str(cloud.get("release_reason") or "manual")
+        if state == "queued":
+            try:
+                _request_public_task_cloud_release(
+                    task_id, schedule_release=False, reload_workers=False,
+                )
+                prepared = True
+            except Exception as exc:  # noqa: BLE001
+                log.warning("登记待释放实例失败，下轮继续: %s", type(exc).__name__)
+                continue
+        by_reason.setdefault(reason, []).append((task_id, instance_id))
+        in_flight.add(instance_id)
+        capacity -= 1
+    if prepared:
+        _reload_worker_configs()
+    for reason, instances in by_reason.items():
+        _schedule_cloud_instances_release_batch(instances, reason=reason)
 
 
 def _find_public_task(task_id: str) -> dict:
@@ -4923,7 +5064,7 @@ def admin_pause_public_task(task_id: str, request: Request = None):
     job_id = target.get("job_id", "")
     if not worker_id:
         raise HTTPException(400, "任务缺少 worker_id")
-    if worker_id not in list_workers():
+    if worker_id not in _public_task_worker_snapshot([target]):
         target["status"] = "terminated"
         target["reason"] = "worker_deleted"
         target["terminated_at"] = time.time()
@@ -4967,7 +5108,7 @@ def admin_resume_public_task(task_id: str, request: Request = None):
     job_id = target.get("job_id", "")
     if not worker_id:
         raise HTTPException(400, "任务缺少 worker_id")
-    worker = list_workers().get(worker_id)
+    worker = _public_task_worker_snapshot([target]).get(worker_id)
     if not worker:
         target["status"] = "terminated"
         target["reason"] = "worker_deleted"
@@ -5049,6 +5190,17 @@ def _list_workers_snapshot(user: dict | None = None):
     worker 自注册：起 `main.py worker` 即往 bus 发心跳，无需在 settings.yaml 登记就能被指派。
     settings.yaml 仅提供 program/max_slots/public_ip 默认值与「离线占位」展示；活 worker 以心跳为准。
     """
+    if split_enabled():
+        # 网站、日志和云进程都可能读取声明，账号归属变更后不能沿用旧副本。
+        global _worker_config_stamp
+        try:
+            stat = os.stat(SETTINGS_PATH)
+            stamp = (stat.st_ino, stat.st_mtime_ns)
+        except FileNotFoundError:
+            stamp = ()
+        if stamp != _worker_config_stamp:
+            _reload_worker_configs()
+            _worker_config_stamp = stamp
     # CPP 云 Worker 由 CPP 专用控制台和数据库管理，绝不投影进 B 站 Worker 列表。
     live = {
         worker_id: worker
@@ -5169,7 +5321,7 @@ def assign_worker(worker_id: str, body: dict, request: Request = None):
     wc = _worker_configs.get(worker_id)
     # program 优先级：① body 显式 → ② worker 心跳实际上报（自注册 worker 的唯一真相）
     # → ③ settings.yaml 声明 → ④ 账号默认。
-    live_program = (_bus.list_workers().get(worker_id, {}) or {}).get("program") if _bus else None
+    live_program = worker_heartbeats(_bus, [worker_id]).get(worker_id, {}).get("program")
     program = (body.get("program") or live_program
                or (wc.program if wc else None) or acc.program)
     program = (program or "").strip().lower()
@@ -5374,8 +5526,10 @@ def watch_worker_logs(worker_id: str, request: Request, ttl: float = 30.0):
 
 
 @app.get("/workers/{worker_id}/logs/recent")
-def recent_worker_logs(worker_id: str, request: Request, limit: int = 300):
-    if worker_id not in list_workers(request):
+def recent_worker_logs(worker_id: str, request: Request, limit: int = 300,
+                       after_id: int | None = None, before_id: int | None = None):
+    historical = worker_id not in list_workers(request)
+    if historical:
         # 成功后自动释放、手动删除/恢复的实例不再出现在实时 Worker 列表，
         # 但其日志仍是当前管理员名下任务的历史数据，不能因此返回 404。
         task = next(
@@ -5389,6 +5543,14 @@ def recent_worker_logs(worker_id: str, request: Request, limit: int = 300):
             raise HTTPException(404, "Worker 不存在")
         _require_owner_access(request, _task_owner_id(task))
     limit = max(1, min(int(limit or 300), 1000))
+    if after_id is not None or before_id is not None:
+        if _bus and not historical and before_id is None:
+            _bus.mark_log_interest(worker_id, ttl=45)
+        if not _store:
+            return {"lines": [], "has_more": False}
+        return _store.worker_log_page(
+            worker_id, limit=limit, after_id=after_id, before_id=before_id,
+        )
     lines = _store.get_worker_logs(worker_id, limit=limit) if _store else []
     latest_persisted_ts = max(
         (float(item.get("ts") or 0) for item in lines),
@@ -5803,6 +5965,87 @@ def _ticket_catalog_super_admin(request: Request) -> dict:
     return actor
 
 
+_activity_deletion_lock = threading.RLock()
+
+
+def _activity_deletion_preview(project_id: int) -> tuple[dict, dict]:
+    from .activity_deletion import fingerprint
+    from .config import load_accounts
+    if project_id <= 0:
+        raise HTTPException(400, "活动 ID 无效")
+    if not _store:
+        raise HTTPException(503, "记录存储尚未就绪")
+    tasks = _public_task_snapshot()
+    scope = _store.activity_deletion_scope(project_id, tasks)
+    from .cpp_business.router import repository as cpp_repository
+    scope["marketplace_orders"] = sorted(set(scope["marketplace_orders"]) - cpp_repository.marketplace_order_ids())
+    accounts = load_accounts()
+    scope["override_ids"] = sorted(key for key, account in accounts.items() if account.activity_project_id == project_id)
+    catalog = next((row for row in TicketCatalogRepository(PUBLIC_TICKET_CATALOG_PATH).snapshot() if _safe_int(row.get("project_id"), 0) == project_id), None)
+    scope["catalog"] = catalog
+    if not (scope["task_ids"] or scope["job_ids"] or scope["override_ids"] or catalog):
+        raise HTTPException(404, "活动不存在或已删除")
+    blockers = []
+    decorated = _decorate_public_tasks(scope["public_tasks"]) if scope["public_tasks"] else []
+    for task in decorated:
+        cloud = task.get("cloud") or {}
+        instance_pending = bool(cloud.get("instance_id") and not cloud.get("released_at"))
+        inactive_without_job = task.get("status") in {"pending_review", "rejected", "provision_failed", "dispatch_failed"} and not task.get("job_id")
+        stopped_without_instance = task.get("status") in {"stopped", "instance_stopped"} and (cloud.get("released_at") or not cloud.get("instance_id"))
+        if instance_pending or (task.get("status") not in TERMINAL_PUBLIC_TASK_STATUSES and not inactive_without_job and not stopped_without_instance):
+            blockers.append(str(task.get("task_id") or ""))
+    live_workers = worker_heartbeats(_bus, scope["all_worker_ids"])
+    if any(int((live_workers.get(worker_id) or {}).get("busy_slots") or 0) > 0 for worker_id in scope["all_worker_ids"]):
+        blockers.append("正在执行的 Worker")
+    scope["counts"]["accounts_preserved"] = len(set(scope["account_ids"]) | set(scope["override_ids"]))
+    first = next(iter(scope["public_tasks"]), {})
+    name = str((catalog or {}).get("display_name") or first.get("project_name") or (first.get("assign_body") or {}).get("project_name") or f"活动 {project_id}")
+    preview = {"project_id": project_id, "name": name, "counts": scope["counts"], "can_delete": not blockers, "blocked_tasks": blockers, "confirmation_token": fingerprint(scope)}
+    return scope, preview
+
+
+@app.get("/admin/activities/{project_id}/deletion")
+def preview_activity_deletion(project_id: int, request: Request):
+    _ticket_catalog_super_admin(request)
+    with _activity_deletion_lock:
+        return _activity_deletion_preview(project_id)[1]
+
+
+@app.post("/admin/activities/{project_id}/delete")
+def delete_activity(project_id: int, body: dict, request: Request):
+    actor = _ticket_catalog_super_admin(request)
+    from .activity_deletion import ActivityChanged
+    from .platform.xianyu import _repository
+    with _activity_deletion_lock:
+        scope, preview = _activity_deletion_preview(project_id)
+        if not body.get("confirmation_token") or body["confirmation_token"] != preview["confirmation_token"]:
+            raise HTTPException(409, "活动数据已变化，请重新打开删除菜单并确认")
+        if not preview["can_delete"]:
+            raise HTTPException(409, "活动仍有执行中的任务或未释放的云服务器，请先停止任务并释放服务器")
+        try:
+            removed = _store.delete_activity_records(scope)
+        except ActivityChanged as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if not postgres_enabled():
+            repository = PublicTaskRepository(PUBLIC_TASKS_PATH)
+            for task in scope["public_tasks"]:
+                repository.remove(task["task_id"])
+            _update_account_fields_batch({key: {"activity_project_id": 0} for key in scope["override_ids"]})
+        TicketCatalogRepository(PUBLIC_TICKET_CATALOG_PATH).remove(project_id)
+        if scope["marketplace_orders"]:
+            _repository().delete_activity_orders(scope["marketplace_orders"])
+        if _bus:
+            for worker_id in scope["worker_ids"]:
+                # 仅移除闲置且未被其他活动引用的残留心跳，不操作云实例。
+                if worker_id.startswith(("public-worker-", "cloud-worker-")):
+                    _bus.forget_worker(worker_id)
+        _read_cache.invalidate()
+        _record_admin_operation("activity_deleted", label=preview["name"], detail=f"删除活动 {project_id}，保留账号与购买人；申请 {preview['counts']['applications']} 条", owner_admin_id=int(actor["id"]))
+        if _bus:
+            _bus.publish({"type": "activity_deleted", "project_id": project_id, "worker_ids": scope["worker_ids"]})
+        return {"status": "ok", "project_id": project_id, "counts": removed, "accounts_preserved": True, "worker_ids": scope["worker_ids"]}
+
+
 @app.get("/admin/ticket-catalog")
 def admin_ticket_catalog(request: Request):
     user = _request_admin(request)
@@ -6067,13 +6310,13 @@ def history_audit_attempts(
 def _audit_snapshot_for_user(
     user: dict,
     *,
-    limit: int = ADMIN_AUDIT_DEFAULT_ROWS,
+    limit: int | None = ADMIN_AUDIT_DEFAULT_ROWS,
 ) -> dict[str, list[dict]]:
     """一次读取并缓存审计的两张关联视图，供审计、收益和订单鉴权复用。"""
     if not _store:
         return {"results": [], "applications": []}
     owner_filter = _owner_query_filter(user)
-    bounded_limit = max(1, min(int(limit or ADMIN_AUDIT_DEFAULT_ROWS), ADMIN_AUDIT_MAX_ROWS))
+    bounded_limit = None if limit is None else max(1, min(int(limit or ADMIN_AUDIT_DEFAULT_ROWS), ADMIN_AUDIT_MAX_ROWS))
     owner_ids = None
     if owner_filter is None and user.get("role") != "super_admin":
         owner_ids = tuple(sorted(_visible_owner_ids_for(user) or ()))
@@ -6100,6 +6343,17 @@ def _audit_snapshot_for_user(
         ("audit_snapshot", id(_store), _read_scope_key(user), bounded_limit),
         load,
         ttl=READ_CACHE_TTL_SECONDS,
+    )
+
+
+def _revenue_success_rows_for_user(user: dict) -> list[dict]:
+    if not _store:
+        return []
+    scope = _read_scope_key(user)
+    return _read_cache.get(
+        ("revenue_success", id(_store), scope),
+        lambda: _scope_history_rows(_store.get_revenue_success_rows(scope[-1]), user),
+        ttl=15,
     )
 
 
@@ -6234,6 +6488,7 @@ def admin_navigation_bootstrap(
     request: Request,
     parts: str = "",
     response: Response = None,
+    revenue_cursor: str | None = None,
 ):
     """按当前页面所需部分合并返回实时数据，减少公网往返与重复请求。"""
     user = _request_admin(request)
@@ -6241,6 +6496,9 @@ def admin_navigation_bootstrap(
         part.strip() for part in str(parts or "").split(",") if part.strip()
     ))
     loaders = _navigation_bootstrap_loaders(request)
+    if revenue_cursor is not None and "revenue" in requested:
+        from .platform.xianyu import xianyu_revenue_history_snapshot
+        loaders["revenue"] = lambda: xianyu_revenue_history_snapshot(request, revenue_cursor)
     unknown = [part for part in requested if part not in loaders]
     if not requested or unknown:
         detail = f"未知导航数据部分: {', '.join(unknown)}" if unknown else "缺少导航数据部分"
@@ -6255,7 +6513,7 @@ def admin_navigation_bootstrap(
         covered_parts.extend(
             part for part in ("adminUsers", "ticketCatalog") if part in requested
         )
-    if "revenue" in requested and "audit" in requested:
+    if revenue_cursor is None and "revenue" in requested and "audit" in requested:
         covered_parts.append("audit")
     effective_requested = [part for part in requested if part not in covered_parts]
     return {
@@ -6338,6 +6596,8 @@ async def websocket_endpoint(ws: WebSocket):
         await ws.close()
         return
 
+    from .log_pages import LogSubscription
+    subscription = LogSubscription(ws)
     # 连接时回放最近日志事件 + 记录最新 seq。
     # 先取最新 seq（只拉最后 1 条），再用 Lua 过滤只取日志类事件（不拉全量 400 条到 Python）。
     try:
@@ -6348,7 +6608,10 @@ async def websocket_endpoint(ws: WebSocket):
     log.info("WS 客户端已连接 (last_seq=%d)", last_seq)
     # 回放：拉最近 400 条但只发日志类（Lua 在 Redis 内过滤，只返回匹配项，不传全量）
     try:
-        if hasattr(_bus, '_LUA_EVENTS_SINCE'):
+        if subscription.targeted:
+            # 订阅客户端通过按实例分页接口读取历史，避免先推送全部实例。
+            backlog = []
+        elif hasattr(_bus, '_LUA_EVENTS_SINCE'):
             # Lua 过滤：只返回 worker_log / worker_error 类型的事件
             backlog = await run_in_threadpool(
                 _bus._recent_events_filtered, 400,
@@ -6359,7 +6622,7 @@ async def websocket_endpoint(ws: WebSocket):
                        if ev.get("type") in ("worker_log", "worker_error")]
         # 重连只补最新日志；旧日志仍可按 worker 从持久化接口查询。
         backlog_scope = None
-        if admin_user.get("role") != "super_admin":
+        if backlog and admin_user.get("role") != "super_admin":
             backlog_scope = await run_in_threadpool(
                 _event_visibility_scope,
                 admin_user,
@@ -6372,17 +6635,8 @@ async def websocket_endpoint(ws: WebSocket):
     except Exception:
         return
 
-    # 并发任务：持续读 socket，仅用于侦测断开（收到任何帧/断开都触发 stop）
     disconnected = asyncio.Event()
-
-    async def _watch():
-        try:
-            while True:
-                await ws.receive()
-        except Exception:
-            disconnected.set()
-
-    watcher = asyncio.create_task(_watch())
+    watcher = asyncio.create_task(subscription.watch(disconnected))
     visibility_scope = None
     visibility_scope_at = 0.0
     try:
@@ -6413,8 +6667,22 @@ async def websocket_endpoint(ws: WebSocket):
                 visibility_scope_at = time.monotonic()
             deliver_events = [
                 ev for ev in new_events
-                if _visible_event(ev, admin_user, visibility_scope)
-            ][-WS_EVENT_DELIVERY_LIMIT:]
+                if (ev.get("type") != "worker_log" or subscription.accepts(ev))
+                and _visible_event(ev, admin_user, visibility_scope)
+            ]
+            if subscription.targeted:
+                # 实时日志不能挤掉状态通知。漏掉的普通行按数据库游标补齐。
+                important = [ev for ev in deliver_events
+                             if ev.get("type") != "worker_log" or ev.get("priority")]
+                slots = max(0, WS_EVENT_DELIVERY_LIMIT - len(important))
+                normal = [ev for ev in deliver_events
+                          if ev.get("type") == "worker_log" and not ev.get("priority")]
+                deliver_events = sorted(
+                    important[-WS_EVENT_DELIVERY_LIMIT:] + (normal[-slots:] if slots else []),
+                    key=lambda ev: ev.get("seq", 0),
+                )
+            else:
+                deliver_events = deliver_events[-WS_EVENT_DELIVERY_LIMIT:]
             for ev in deliver_events:
                 # ASGI 的 send 在底层 TCP 已失效时不一定立刻抛异常；接收任务才是
                 # 可靠的断开信号。批量审批会瞬间产生数百条事件，若不在批次内
@@ -6454,5 +6722,6 @@ def start_api(host: str = "0.0.0.0", port: int = 8000):
         port=port,
         log_level="info",
         timeout_keep_alive=30,
+        timeout_graceful_shutdown=8,
         backlog=4096,
     )

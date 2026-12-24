@@ -17,19 +17,17 @@ test('CPP 与 B 站任务卡标题下方统一显示提交时间和活动名', (
   assert.equal(taskCardSubtext(task, task.event_name), '2026/8/16 07:08:44 · COMICUPG08')
   assert.equal(taskCardSubtext(task), '2026/8/16 07:08:44 · B站活动')
 
-  const cpp = source('src/components/CppAdminPage.vue')
+  const cpp = source('src/components/CppWorkerConsole.vue')
   const worker = source('src/components/WorkerConsole.vue')
-  assert.match(cpp, /<small>\{\{ taskSubtext\(task\) \}\}<\/small>/)
-  assert.doesNotMatch(cpp, /task\.status_message \|\| taskSubtext\(task\)/)
+  assert.match(cpp, /<WorkerConsole[\s\S]*cpp-console/)
+  assert.match(worker, /<small :title="instanceSubtext\(row\)">\{\{ instanceSubtext\(row\) \}\}<\/small>/)
   assert.match(worker, /function instanceSubtext\(row\) \{[\s\S]*taskCardSubtext\(row\.task\)/)
 })
 
 test('CPP 与 B 站待审核徽标统一为黄色并使用同一卡头尺寸', () => {
-  const cpp = source('src/components/CppAdminPage.vue')
   const worker = source('src/components/WorkerConsole.vue')
 
   assert.match(worker, /if \(\['pending_review', 'submitted'\]\.includes\(s\)\) return 'pending'/)
   assert.match(worker, /\.state\.pending\s*\{[^}]*color:\s*#a66b00;[^}]*background:\s*#fff7df;/)
-  assert.match(cpp, /\.cpp-task-head \.state\{[^}]*min-height:28px;[^}]*padding:4px 10px;[^}]*font-size:12px;/)
-  assert.match(cpp, /\.state\.pending\{color:#a66b00;background:#fff7df\}/)
+  assert.match(worker, /class="state" :class="rowStateClass\(row\)"/)
 })

@@ -82,6 +82,12 @@ test('收益活动账本按活动展开开抢批次并使用手风琴选择', ()
   assert.match(revenue, /<strong :title="campaign\.title">\{\{ campaign\.title \}\}<\/strong>/)
 })
 
+test('各活动收益柱形与活动账本使用相同的活动对象切换', () => {
+  assert.match(revenue, /@click="selectCampaign\(item\.campaign\)"/)
+  assert.match(revenue, /const managerActivityItems = computed\([\s\S]*?id: campaign\.key,\s*campaign,/)
+  assert.doesNotMatch(revenue, /selectCampaign\(item\.id\)/)
+})
+
 test('收益活动账本沿用账号活动分类的尺寸与单行名称，并保留收益信息', () => {
   assert.match(revenue, /\.revenue-workspace \{[^}]*grid-template-columns:280px minmax\(0,1fr\)/)
   assert.match(revenue, /\.ledger-campaign \{[^}]*min-height:58px;[^}]*padding:8px 9px;/)
@@ -149,7 +155,7 @@ test('闲鱼账号目录以紧凑连续行展示真实连接概览', () => {
     management.indexOf('.ticket-catalog-card > .catalog-workflow'),
   )
 
-  assert.match(directoryTemplate, /class="xianyu-directory-summary"[\s\S]*?visibleXianyuAccounts\.filter\(item => item\.session\.connected\)\.length/)
+  assert.match(directoryTemplate, /class="xianyu-directory-summary"[\s\S]*?visibleXianyuAccounts\.filter\(item => xianyuSessionState\(item\.session\) === 'valid'\)\.length/)
   assert.match(directoryTemplate, /class="xianyu-account-title"[\s\S]*?class="xianyu-account-state"/)
   assert.doesNotMatch(directoryTemplate, /xianyuSession\.connected/)
   assert.match(directoryStyles, /\.xianyu-directory \{ display: grid; gap: 0; padding: 0; \}/)

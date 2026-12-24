@@ -73,7 +73,7 @@ def recovered_public_task_from_success(
     }
 
 
-def persist_public_task_result(result: AttemptResult) -> bool:
+def persist_public_task_result(result: AttemptResult, *, request_release: bool = False) -> bool:
     """按 job_id 保存最终状态；返回是否找到并更新了任务。"""
     if not result.job_id:
         return False
@@ -86,70 +86,9 @@ def persist_public_task_result(result: AttemptResult) -> bool:
         return False
     if not current:
         return False
-    current_status = str(current.get("status") or "")
-    current_cloud = current.get("cloud") or {}
-    enrich_success_order = (
-        current_status == "success"
-        and bool(result.success)
-        and bool(str(result.order_id or "").strip())
-        and not bool(str(current.get("order_id") or "").strip())
-    )
-    # A durable worker success is stronger evidence than a preceding manual
-    # release.  The latter can race with the order-list confirmation and used
-    # to hide genuinely successful orders permanently.
-    if current_status in _TERMINAL_STATUSES and not (
-        enrich_success_order or result.success
-    ):
-        return False
-    if current_cloud.get("released_at") and not result.success:
-        return False
 
     def update(task: dict) -> bool:
-        # The snapshot can change between find_job() and mutate_job(). Repeat the
-        # terminal guard inside the atomic mutation so a delayed Redis result
-        # cannot resurrect a task after its cloud server has been released.
-        status = str(task.get("status") or "")
-        cloud = task.get("cloud") or {}
-        enrich_order = (
-            status == "success"
-            and bool(result.success)
-            and bool(str(result.order_id or "").strip())
-            and not bool(str(task.get("order_id") or "").strip())
-        )
-        if status in _TERMINAL_STATUSES and not (enrich_order or result.success):
-            return False
-        if cloud.get("released_at") and not result.success:
-            return False
-        reason = str(result.reason or "")
-        task["result"] = {
-            "job_id": result.job_id,
-            "success": bool(result.success),
-            "order_id": str(result.order_id or ""),
-            "reason": reason,
-            "ts": float(result.ts or time.time()),
-        }
-        task["result_at"] = float(result.ts or time.time())
-        task["updated_at"] = time.time()
-        if result.success:
-            task["status"] = "success"
-            task["reason"] = "ok"
-            task["order_id"] = str(result.order_id or task.get("order_id") or "")
-            task["success_at"] = task.get("success_at") or float(
-                result.ts or time.time()
-            )
-        elif reason in _STOP_REASONS:
-            task["status"] = "stopped"
-            task["reason"] = reason
-        elif reason in _TERMINAL_REASONS:
-            task["status"] = "terminated"
-            task["reason"] = reason
-        elif reason == "cancelled":
-            task["status"] = "cancelled"
-            task["reason"] = reason
-        else:
-            task["status"] = "failed"
-            task["reason"] = reason
-        return True
+        return apply_public_task_result(task, result, request_release=request_release)
 
     try:
         return repository.mutate_job(str(result.job_id), update)
@@ -157,3 +96,49 @@ def persist_public_task_result(result: AttemptResult) -> bool:
         # 结果已经落 SQLite；公开任务快照失败不能阻断结果广播和订单号核对。
         log.warning("公开任务结果快照写入失败: job=%s error=%s", result.job_id, exc)
         return False
+
+
+def apply_public_task_result(task: dict, result: AttemptResult, *, request_release: bool) -> bool:
+    """在任务写锁内合并结果。迟到的失败回执不能覆盖成功或已释放状态。"""
+    status = str(task.get("status") or "")
+    cloud = task.get("cloud") or {}
+    if status in _TERMINAL_STATUSES and not result.success:
+        return False
+    if cloud.get("released_at") and not result.success:
+        return False
+    reason = str(result.reason or "")
+    task["result"] = {
+        "job_id": result.job_id,
+        "success": bool(result.success),
+        "order_id": str(result.order_id or ""),
+        "reason": reason,
+        "ts": float(result.ts or time.time()),
+    }
+    task["result_at"] = float(result.ts or time.time())
+    task["updated_at"] = time.time()
+    if result.success:
+        # 释放意图与成功状态一起写入；重启后由协调服务恢复。
+        # pending 跳过手动终止步骤，保留原始订单和成功状态。
+        if (request_release and cloud.get("instance_id") and not cloud.get("released_at")
+                and not cloud.get("release_requested_at")):
+            cloud.update(release_requested_at=time.time(), release_state="pending",
+                         release_reason="job_success")
+        task["status"] = "success"
+        task["reason"] = "ok"
+        task["order_id"] = str(result.order_id or task.get("order_id") or "")
+        task["success_at"] = task.get("success_at") or float(
+            result.ts or time.time()
+        )
+    elif reason in _STOP_REASONS:
+        task["status"] = "stopped"
+        task["reason"] = reason
+    elif reason in _TERMINAL_REASONS:
+        task["status"] = "terminated"
+        task["reason"] = reason
+    elif reason == "cancelled":
+        task["status"] = "cancelled"
+        task["reason"] = reason
+    else:
+        task["status"] = "failed"
+        task["reason"] = reason
+    return True

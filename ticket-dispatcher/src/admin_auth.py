@@ -250,7 +250,6 @@ class AdminAuthService:
         self._verify_geetest_override = verify_geetest
         self._lock = threading.RLock()
         self._dummy_password = _password_hash("not-a-real-password-123")
-        self._ws_tickets: dict[str, tuple[int, int, int, str]] = {}
         self._public_auth_cleanup_at = 0
         if postgres_enabled():
             from .postgres_admin_runtime import PostgresAdminRuntimeState
@@ -281,6 +280,11 @@ class AdminAuthService:
             db.execute("PRAGMA journal_mode = WAL")
             db.executescript(
                 """
+                CREATE TABLE IF NOT EXISTS admin_ws_tickets (
+                    digest TEXT PRIMARY KEY, user_id INTEGER NOT NULL,
+                    token_version INTEGER NOT NULL, expires_at INTEGER NOT NULL,
+                    perspective TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS admin_users (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     username TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -2288,25 +2292,24 @@ class AdminAuthService:
     ) -> str:
         ticket = secrets.token_urlsafe(32)
         now = _now()
-        with self._lock:
-            self._ws_tickets = {
-                key: value for key, value in self._ws_tickets.items()
-                if value[2] > now
-            }
-            self._ws_tickets[_token_digest(ticket)] = (
-                int(user_id),
-                int(token_version),
-                now + 30,
-                LEVEL_ONE_PERSPECTIVE
-                if perspective == LEVEL_ONE_PERSPECTIVE
-                else "",
+        # 由网站签发，实时日志服务消费。只保存摘要，保留原有 30 秒有效期。
+        with self._connect() as db:
+            db.execute("DELETE FROM admin_ws_tickets WHERE expires_at<=?", (now,))
+            db.execute(
+                "INSERT INTO admin_ws_tickets VALUES(?,?,?,?,?)",
+                (_token_digest(ticket), int(user_id), int(token_version), now + 30,
+                 LEVEL_ONE_PERSPECTIVE if perspective == LEVEL_ONE_PERSPECTIVE else ""),
             )
         return ticket
 
     def consume_ws_ticket(self, ticket: str) -> dict[str, Any]:
         now = _now()
-        with self._lock:
-            value = self._ws_tickets.pop(_token_digest(str(ticket or "")), None)
+        with self._connect() as db:
+            value = db.execute(
+                "DELETE FROM admin_ws_tickets WHERE digest=? "
+                "RETURNING user_id,token_version,expires_at,perspective",
+                (_token_digest(str(ticket or "")),),
+            ).fetchone()
         if not value or value[2] <= now:
             raise HTTPException(401, "WebSocket 凭证无效")
         with self._connect() as db:

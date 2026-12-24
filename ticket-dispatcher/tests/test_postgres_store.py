@@ -145,6 +145,7 @@ def test_full_audit_store_contract_roundtrip():
     assert store.get_attempt("job-contract")["owner_admin_id"] == 7
     assert store.get_result("job-contract")["detail"] == "done"
     assert len(store.get_worker_logs("worker-1")) == 2
+    assert store.order_output_states(["job-contract"]) == {"job-contract": (True, True, 120.0)}
     assert len(store.get_worker_events(owner_admin_id=7)) == 1
     assert len(store.get_operation_events(owner_admin_id=7)) == 1
     assert len(store.get_audit_applications(owner_admin_id=7)) == 1
@@ -156,3 +157,48 @@ def test_full_audit_store_contract_roundtrip():
     assert store.reassign_attempt_owner("bili-1", 8) == 1
     assert store.clear_audit(150) == 150
     assert store.audit_cutoff() == 150
+
+
+def test_split_result_and_release_commit_together(monkeypatch):
+    from src.postgres_state_repository import PostgresPublicTaskRepository
+
+    store = PostgresStore()
+    repo = PostgresPublicTaskRepository()
+    repo.upsert(dict(task_id="isolated", job_id="job-split", status="running",
+                     cloud={"instance_id": "i-test"}))
+    result = AttemptResult(job_id="job-split", worker_id="w-split", success=True, order_id="order")
+    event = dict(worker_id="w-split", lines=["测试订单已确认"], job_id=result.job_id)
+
+    def fail(*args):
+        raise RuntimeError("模拟中断")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PostgresPublicTaskRepository, "_save", fail)
+        with pytest.raises(RuntimeError, match="模拟中断"):
+            store.record_dispatch_result(result, request_release=True, confirmation=event)
+    assert not store.get_result(result.job_id)
+    assert not store.get_worker_logs(result.worker_id)
+    assert repo.find_job(result.job_id)["status"] == "running"
+    assert store.record_dispatch_result(result, request_release=True, confirmation=event)
+    assert store.get_result(result.job_id)["order_id"] == "order"
+    assert len(store.get_worker_logs(result.worker_id)) == 1
+    task = repo.find_job(result.job_id)
+    assert task["status"] == "success"
+    assert task["cloud"]["release_state"] == "pending"
+
+
+def test_log_page_cursor_preserves_duplicate_lines_and_scope():
+    store = PostgresStore()
+    assert store.record_worker_log_events([
+        {"worker_id": "one", "event_uid": "first", "lines": ["A", "A"], "line_ts": [10, 11]},
+        {"worker_id": "other", "event_uid": "hidden", "lines": ["B"]},
+        {"worker_id": "one", "event_uid": "second", "lines": ["C"]},
+    ])
+    latest = store.worker_log_page("one", after_id=0, limit=2)
+    assert latest["has_more"]
+    assert [row["key"] for row in latest["lines"]] == ["first:1", "second:0"]
+    before = store.worker_log_page("one", before_id=latest["lines"][0]["id"])
+    assert [row["ts"] for row in before["lines"]] == [10]
+    assert not before["has_more"]
+    after = store.worker_log_page("one", after_id=before["lines"][0]["id"], limit=1)
+    assert after["has_more"] and after["lines"][0]["ts"] == 11

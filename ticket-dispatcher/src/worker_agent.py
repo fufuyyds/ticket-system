@@ -16,15 +16,29 @@
 """
 from __future__ import annotations
 import logging
+import re
+import uuid
+import zlib
+from collections import deque
 from typing import Optional
 
 from .bus import Bus
 from .clock import Clock, DEFAULT_CLOCK
 from .driver import get_driver
+from .driver.biliticket import is_biliticket_success_text
 from .executor import Executor
 from .models import AttemptResult, ControlSignal, Job
 
 log = logging.getLogger("worker")
+
+
+# 只影响上传时机。成功判断仍使用 Driver 和账号订单核对逻辑。
+_URGENT_LOG = re.compile(
+    r"成功|订单号|失败|异常|退出|失效|过期|登录失效|风控|错误|"
+    r"order[_ ]?id|success|failed|error|exception|fatal|traceback|exit code", re.I,
+)
+_LOG_BATCH_SECONDS = 5
+_LOG_CHUNK = 40
 
 
 class WorkerAgent:
@@ -50,6 +64,18 @@ class WorkerAgent:
         self._last_result: Optional[dict] = None   # 供控制台展示上次抢票结果
         self._last_hb = 0.0
         self._announce_offline = True
+        self._batch_logs = bool(getattr(bus, "supports_durable_events", False)
+                                and callable(getattr(bus, "log_wanted", None)))
+        # 不同节点采用固定的上传周期和行数门槛，重启后仍错峰。
+        phase = zlib.crc32(worker_id.encode())
+        self._log_interval = _LOG_BATCH_SECONDS - (phase % 1501) / 1000
+        self._log_threshold = _LOG_CHUNK - (phase >> 16) % 9
+        self._idle_ticks = 0
+        self._watch_check_at = float("-inf")
+        self._watched = False
+        self._log_buffers = {}
+        self._outbox = deque()
+        self._pending_results = deque()
 
     # ── 主循环 ──
 
@@ -60,7 +86,7 @@ class WorkerAgent:
         while self._running:
             try:
                 self.tick_once()
-                self.clock.sleep(self.poll_interval)
+                self.clock.sleep(self._next_poll_delay())
             except KeyboardInterrupt:
                 log.info("收到中断，关闭 Worker agent")
                 break
@@ -69,12 +95,23 @@ class WorkerAgent:
                 self.clock.sleep(1)
         self._shutdown()
 
+    def _next_poll_delay(self) -> float:
+        """连续空闲才退让，运行中、待上报和正常心跳不受影响。"""
+        if (self.executor.busy_slots or self._pending_results or self._outbox
+                or self._log_buffers or not self._running):
+            self._idle_ticks = 0
+            return self.poll_interval
+        self._idle_ticks = min(self._idle_ticks + 1, 10)
+        delay = self.poll_interval * 2 ** (self._idle_ticks // 5)
+        until_beat = self._last_hb + self.heartbeat_interval - self.clock.now()
+        return max(self.poll_interval, min(delay, 1.0, until_beat))
+
     def tick_once(self):
         """单轮：心跳 + 消费 Job + 轮询结果 + 处理信号。测试可直接调用（配合 FakeClock）。"""
         now = self.clock.now()
         was_running = self._running
         # 心跳
-        if now - self._last_hb > self.heartbeat_interval:
+        if now - self._last_hb >= self.heartbeat_interval:
             self._heartbeat()
             self._last_hb = now
         # 处理控制信号（先于 poll：cancel 产出的 cancelled 结果同 tick 被 _poll_results 收走）
@@ -88,12 +125,16 @@ class WorkerAgent:
         # 轮询结果（含 cancel/超时 产出的结果 → 清当前 + 立即心跳）
         self._poll_results()
 
+    def request_shutdown(self):
+        self._running = False
+
     def stop(self, cancel_running: bool = True, announce_offline: bool = True,
              reason: str = "worker_shutdown", detail: str = ""):
         self._running = False
         self._announce_offline = announce_offline
         if cancel_running:
             self.executor.cancel_all(graceful=False, reason=reason, detail=detail)
+            self._flush_shutdown_logs()
             self._current_task_id = None
             self._current_job_id = None
             self._current = None
@@ -187,6 +228,7 @@ class WorkerAgent:
         job = self.bus.pop_job(self.worker_id, timeout=0)
         if job is None:
             return
+        self._idle_ticks = 0
         configured_program = (self.program or "").strip().lower()
         job_program = (job.program or "").strip().lower()
         if configured_program and job_program != configured_program:
@@ -209,6 +251,7 @@ class WorkerAgent:
             return
         self.bus.publish({
             "type": "worker_log",
+            "realtime": self._log_watched(),
             "worker_id": self.worker_id,
             "job_id": job.job_id,
             "task_id": job.task_id,
@@ -260,6 +303,7 @@ class WorkerAgent:
             })
             self.bus.publish({
                 "type": "worker_log",
+                "realtime": self._log_watched(),
                 "worker_id": self.worker_id,
                 "job_id": job.job_id,
                 "task_id": job.task_id,
@@ -276,10 +320,14 @@ class WorkerAgent:
 
     def _poll_results(self):
         done, final_lines = self.executor.tick()
+        self._pending_results.extend(done)
         # 完成 slot 的最后一波日志（在 slot 移除前 drain 的），推成 worker_log
         for job, lines in final_lines:
-            self._publish_worker_log_lines(job, lines)
-        for job, result in done:
+            self._publish_worker_log_lines(job, lines, defer_send=True)
+        while self._pending_results:
+            job, result = self._pending_results[0]
+            self._flush_logs(job.job_id)
+            self._send_logs()
             if str(job.program or "").lower() == "biliticket":
                 # 严格位于最后一批原始 stdout 之后、结果和 idle 心跳之前。
                 self.bus.publish({
@@ -298,6 +346,7 @@ class WorkerAgent:
                 "reason": result.reason, "detail": result.detail, "ts": result.ts,
             }
             self.bus.push_result(result)
+            self._pending_results.popleft()
             if not result.success:
                 self._report_error(result)
             # 该 Job 完成 → 抢到/失败/被停都回到空闲
@@ -322,37 +371,86 @@ class WorkerAgent:
 
     # ── 实时 log 推送 ──
 
-    def _pump_logs(self):
-        """把各在飞 slot 的黑盒增量 stdout 推成 worker_log 事件（节流：每行级别，限量）。
+    def _log_watched(self) -> bool:
+        if not self._batch_logs:
+            return True
+        now = self.clock.now()
+        if now >= self._watch_check_at:
+            self._watch_check_at = now + 1
+            try:
+                self._watched = self.bus.log_wanted(self.worker_id)
+            except Exception:
+                # 订阅状态异常不能阻碍归档和任务结束。
+                self._watched = False
+        return self._watched
 
-        始终 publish（写入 ts:events 列表），让 WS 连接时能回放历史日志——之前只在
-        log_wanted() 时才推，导致没人看时日志不进列表、打开面板后只能看到后续新推的。
-        带宽已由 Lua 增量过滤保障（WS 只拉新增事件，不全量 LRANGE），始终 publish
-        不会产生显著额外流量。失败诊断走 worker_error（_report_error），同理不受限。"""
-        pending = list(self.executor.drain_output())
+    def _pump_logs(self):
+        for job, lines in self.executor.drain_output():
+            self._publish_worker_log_lines(job, lines, defer_send=True)
+        now = self.clock.now()
+        for job_id, (_, entries) in list(self._log_buffers.items()):
+            if self._log_watched() or now - entries[0][0] >= self._log_interval:
+                self._flush_logs(job_id)
+        self._send_logs()
+
+    def _publish_worker_log_lines(self, job: Job, lines: list, *, defer_send=False) -> None:
+        if not lines:
+            return
+        now = self.clock.now()
+        _, entries = self._log_buffers.setdefault(job.job_id, (job, []))
+        entries.extend((now, line) for line in lines)
+        if (len(entries) >= self._log_threshold or self._log_watched()
+                or any(_URGENT_LOG.search(str(line)) or is_biliticket_success_text(line)
+                       for line in lines)):
+            self._flush_logs(job.job_id)
+        if not defer_send:
+            self._send_logs()
+
+    def _flush_logs(self, job_id: str) -> None:
+        pending = self._log_buffers.pop(job_id, None)
         if not pending:
             return
-        for job, lines in pending:
-            self._publish_worker_log_lines(job, lines)
-
-    def _publish_worker_log_lines(self, job: Job, lines: list) -> None:
-        """将原始 stdout 分批推送；限制单事件大小，但绝不丢行或改写原文。"""
-        for start in range(0, len(lines), 40):
-            chunk = lines[start:start + 40]
-            if not chunk:
-                continue
-            self.bus.publish({
-                "type": "worker_log",
-                "worker_id": self.worker_id,
-                "job_id": job.job_id,
-                "task_id": job.task_id,
-                "lines": chunk,
+        job, entries = pending
+        watched = self._log_watched()
+        for start in range(0, len(entries), _LOG_CHUNK):
+            times, lines = zip(*entries[start:start + _LOG_CHUNK])
+            text = "\n".join(map(str, lines))
+            self._outbox.append({
+                "type": "worker_log", "worker_id": self.worker_id,
+                "job_id": job.job_id, "task_id": job.task_id,
+                "event_uid": uuid.uuid4().hex, "ts": times[0],
+                "lines": list(lines), "line_ts": list(times),
+                "realtime": watched,
+                "priority": bool(_URGENT_LOG.search(text) or is_biliticket_success_text(text)),
+                "order_hint": (str(job.program).lower() == "biliticket"
+                               and is_biliticket_success_text(text)),
             })
+
+    def _send_logs(self):
+        # 失败时保留原事件标识，后续重试不会重复写入已入库的行。
+        while self._outbox:
+            self.bus.publish(self._outbox[0])
+            self._outbox.popleft()
+
+    def _flush_shutdown_logs(self):
+        for job, lines in self.executor.take_cancelled_output():
+            self._publish_worker_log_lines(job, lines, defer_send=True)
+        for job_id in list(self._log_buffers):
+            self._flush_logs(job_id)
+        for attempt in range(3):
+            try:
+                self._send_logs()
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                self.clock.sleep(0.3)
 
     # ── 处理控制信号 ──
 
     def _process_signals(self):
         for sig in self.bus.drain_signals(self.worker_id):
+            self._idle_ticks = 0
             sig = ControlSignal.from_dict(sig) if isinstance(sig, dict) else sig
             if sig.signal == "cancel":
                 # 前端的"停止"：立即终止指定/全部在飞 Job，worker 随即回 IDLE
@@ -388,6 +486,7 @@ class WorkerAgent:
     def _shutdown(self):
         log.info("[%s] 关闭中...", self.worker_id)
         self.executor.cancel_all(graceful=False)
+        self._flush_shutdown_logs()
         if self._announce_offline:
             self.bus.heartbeat(self.worker_id, {"worker_id": self.worker_id, "status": "offline"})
             self.bus.publish({"type": "worker_offline", "worker_id": self.worker_id})

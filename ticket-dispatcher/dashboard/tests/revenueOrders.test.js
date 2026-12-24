@@ -66,6 +66,42 @@ test('收益中心只汇总带真实票务订单号的成功结果', () => {
   assert.deepEqual(rows[0].bilibili_order_ids, ['8001000000000001'])
 })
 
+test('订单明细按代理隔离错误重复订单号并按历史成功票务单号去重张数', () => {
+  const xianyu_order_id = 'https://invalid.example'
+  const first = attempt({ xianyu_order_id, ticket_count: 4, buyers_secured: ['a', 'b'], platform_status_state: 'cancelled' })
+  const campaigns = buildRevenueCampaigns([
+    first,
+    { ...first, job_id: 'duplicate-job' },
+    attempt({ job_id: 'other-job', worker_id: 'other-worker', order_id: 'other-ticket',
+      owner_admin_id: 8, xianyu_order_id, buyers_secured: ['c'], platform_status_state: 'refunded' }),
+  ], [])
+  const [campaign] = campaigns
+  assert.equal(campaign.revenue_rows.length, 1)
+  assert.equal(campaign.revenue_rows[0].ticket_count, 3)
+  assert.deepEqual(campaign.revenue_owner_rows.map(row => row.ticket_count), [2, 1])
+})
+
+test('CPP 无票务单号的成功记录可核对闲鱼金额，同一闲鱼订单只计一次收益', () => {
+  const xianyuOrderId = '5120000000000000001'
+  const cppResult = { order_id: '', cpp_success_confirmed: true, xianyu_order_id: xianyuOrderId }
+  const campaigns = buildRevenueCampaigns([
+    attempt(cppResult),
+    attempt({ ...cppResult, job_id: 'job-2', worker_id: 'worker-2' }),
+  ], [])
+  const rows = campaigns[0].revenue_rows
+  assert.equal(rows.length, 1)
+  assert.deepEqual(rows[0].bilibili_order_ids, [])
+  assert.equal(revenueSummary(rows).verified_orders, 0)
+  const priced = attachRevenuePrices(rows, [{
+    order_id: xianyuOrderId,
+    amount_cents: 9000,
+    status_text: '已发货',
+  }])
+  assert.equal(revenueSummary(priced).successful_orders, 2)
+  assert.equal(revenueSummary(priced).revenue_cents, 9000)
+  assert.equal(revenueOrderStatus(priced[0]).label, '已发货')
+})
+
 test('同一闲鱼订单关联多个成功票务订单时收益只计算一次', () => {
   const rows = buildRevenueCampaigns([
     attempt(),

@@ -336,6 +336,37 @@ test('已结束但没有成功订单的执行统一统计为人工终止', () =>
   assert.equal(campaign.managers[0].terminated, 1)
 })
 
+test('成功率按各批次开票时间排除提前终止的测试，保留实际执行记录', () => {
+  const failed = { order_id: '', result_success: false }
+  const rows = [
+    row({ demand_key: 'won', result_ts: 2010 }),
+    row({ ...failed, demand_key: 'boundary', result_ts: 2000 }),
+    row({ ...failed, demand_key: 'pre-release', deadline: 3000, result_ts: 2500, owner_admin_id: 2 }),
+    row({ ...failed, demand_key: 'cpp-pre-stop', deadline: 3000, result_recorded: false, execution_stopped_at: 2999 }),
+    row({ ...failed, demand_key: 'pre-termination', deadline: 3000, result_recorded: false,
+      application_status: 'terminated', application_updated_at: 2999, owner_admin_id: 2 }),
+    row({ ...failed, demand_key: 'post-release', deadline: 3000, result_ts: 3001 }),
+  ]
+  const campaign = buildAuditCampaigns(rows, 4000)[0]
+  assert.deepEqual([campaign.started, campaign.finished, campaign.terminated, campaign.success], [6, 4, 3, 1])
+  assert.deepEqual([campaign.demandStarted, campaign.demandSuccess, campaign.successRate], [3, 1, 1 / 3])
+  assert.equal(campaign.excludedBeforeOpening, 3)
+  const testingManager = campaign.managers.find(manager => manager.id === '2')
+  assert.deepEqual([testingManager.started, testingManager.demandStarted, testingManager.excludedBeforeOpening], [2, 0, 2])
+  assert.deepEqual(buildAuditSaleWindowViews(campaign).map(batch => batch.demandStarted), [2, 1])
+})
+
+test('同一需求测试结束后重新执行仍参与统计，缺少结束时间的历史记录沿用原口径', () => {
+  const failed = { order_id: '', result_success: false }
+  const campaign = buildAuditCampaigns([
+    row({ ...failed, demand_key: 'retry', result_ts: 1999 }),
+    row({ demand_key: 'retry', started_at: 1999, result_ts: 2001 }),
+    row({ ...failed, demand_key: 'unknown', result_ts: null }),
+  ])[0]
+  assert.equal(campaign.successRate, 0.5)
+  assert.equal(campaign.excludedBeforeOpening, 1)
+})
+
 test('返回成功但没有订单号时暂不计入抢票成功', () => {
   const campaign = buildAuditCampaigns([
     row(),

@@ -23,7 +23,7 @@ test('收益中心首次进入先复用单次首屏快照', () => {
 
   assert.match(revenue, /await store\.ensureNavigationParts\(\['revenue'\]\)/)
   assert.doesNotMatch(revenue, /createPageSilentRefresh/)
-  assert.match(scheduler, /if \(parts\.revenue\) \{[\s\S]*?this\.revenueLoaded = true/)
+  assert.match(scheduler, /if \(parts\.revenue\?\.cursor\) \{[\s\S]*?this\.revenueLoaded = true/)
 })
 
 test('管理系统首次进入使用一份合并快照', () => {

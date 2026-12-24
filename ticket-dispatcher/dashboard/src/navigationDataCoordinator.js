@@ -3,7 +3,6 @@ import { isPageDataFresh, pageDataPolicy } from './pageDataPolicy.js'
 
 const DIRECT_PARTS = new Set(['accountDetails', 'cppCatalog'])
 const COVERED_PARTS = {
-  revenue: ['revenue', 'audit'],
   management: ['management', 'adminUsers', 'ticketCatalog'],
 }
 const uniqueParts = parts => [...new Set((Array.isArray(parts) ? parts : []).filter(Boolean))]

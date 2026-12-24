@@ -126,7 +126,45 @@ class _PostgresConnectionFacade:
 
 
 class PostgresStore(Store):
-    """Concurrent PostgreSQL implementation of the scheduler audit store."""
+    """PostgreSQL 调度审计存储，使用独立事务处理并发请求。"""
+
+    def _correct_runtime_order_ids(self, task_ids, old_id, new_id):
+        import json
+        placeholders = ",".join("?" for _ in task_ids)
+        # 审计与运行记录在同一事务内加锁，避免并发编辑互相覆盖。
+        archived = self.conn.execute(
+            f"SELECT xianyu_order_id FROM audit_applications WHERE task_id IN ({placeholders}) FOR UPDATE",
+            tuple(task_ids),
+        ).fetchall()
+        if any(str(row[0] or "").strip() != old_id for row in archived):
+            raise ValueError("订单记录已变化，请刷新后再修改")
+        rows = self.conn.execute(
+            f"SELECT task_id,data FROM runtime_public_tasks WHERE task_id IN ({placeholders}) FOR UPDATE",
+            tuple(task_ids),
+        ).fetchall()
+        for task_id, data in rows:
+            previous = str(data.get("xianyu_order_id") or (data.get("assign_body") or {}).get("xianyu_order_id") or "").strip()
+            if previous != old_id:
+                raise ValueError("订单记录已变化，请刷新后再修改")
+            data["xianyu_order_id"] = new_id
+            if isinstance(data.get("assign_body"), dict):
+                data["assign_body"]["xianyu_order_id"] = new_id
+            self.conn.execute("UPDATE runtime_public_tasks SET data=?::jsonb WHERE task_id=?", (json.dumps(data), task_id))
+
+    def _delete_activity_runtime(self, scope):
+        from .activity_deletion import fingerprint
+        from .activity_deletion import ActivityChanged
+        # 先锁住已确认的任务，避免确认后被并发审批的任务失去服务器记录。
+        for task in scope["public_tasks"]:
+            row = self.conn.execute("SELECT data FROM runtime_public_tasks WHERE task_id=? FOR UPDATE", (task["task_id"],)).fetchone()
+            if not row or fingerprint(row[0]) != fingerprint(task):
+                raise ActivityChanged("活动任务已变化，请重新打开删除菜单")
+        for task in scope["public_tasks"]:
+            self.conn.execute("DELETE FROM runtime_public_tasks WHERE task_id=?", (task["task_id"],))
+        self.conn.execute(
+            "UPDATE runtime_accounts SET data=jsonb_set(data,'{activity_project_id}','0'::jsonb) "
+            "WHERE data->>'activity_project_id'=?", (str(scope["project_id"]),),
+        )
 
     def __init__(self, _db_path: str | None = None):
         self.db_path = "postgresql"
@@ -228,6 +266,8 @@ class PostgresStore(Store):
                 );
                 CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts);
                 CREATE INDEX IF NOT EXISTS idx_worker_logs_worker_ts ON worker_logs(worker_id, ts);
+                CREATE INDEX IF NOT EXISTS idx_worker_logs_worker_id ON worker_logs(worker_id, id);
+                CREATE INDEX IF NOT EXISTS idx_worker_logs_job_id ON worker_logs(job_id);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_worker_logs_source_event
                     ON worker_logs(source_event_uid,source_line_index)
                     WHERE source_event_uid IS NOT NULL;
@@ -238,10 +278,34 @@ class PostgresStore(Store):
                 CREATE INDEX IF NOT EXISTS idx_attempts_owner_admin_id ON attempts(owner_admin_id);
                 CREATE INDEX IF NOT EXISTS idx_worker_events_owner_admin_id ON worker_events(owner_admin_id);
                 CREATE INDEX IF NOT EXISTS idx_operation_events_owner_admin_id ON operation_events(owner_admin_id);
+                ALTER TABLE attempts ADD COLUMN IF NOT EXISTS demand_key TEXT NOT NULL DEFAULT '';
+                ALTER TABLE audit_applications ADD COLUMN IF NOT EXISTS demand_key TEXT NOT NULL DEFAULT '';
             """
             with _pool().connection() as connection:
                 connection.execute(ddl)
             _SCHEMA_READY.add(url)
+
+    def record_dispatch_result(self, result, *, request_release: bool, confirmation=None) -> bool:
+        """回执、任务、确认日志和释放请求同事务提交，避免崩溃后只留下审计记录。"""
+        from .postgres_state_repository import PostgresPublicTaskRepository
+        from .public_task_state import apply_public_task_result
+
+        repository = PostgresPublicTaskRepository()
+        with self._transaction():
+            if not self.record_result(result):
+                return False
+            if confirmation and not self.record_worker_log_events([confirmation]):
+                return False
+            connection = self._local.connection
+            row = connection.execute(
+                "SELECT data FROM runtime_public_tasks WHERE job_id=%s "
+                "ORDER BY sequence DESC LIMIT 1 FOR UPDATE", (result.job_id,),
+            ).fetchone()
+            if row and result.job_id:
+                task = row["data"]
+                if apply_public_task_result(task, result, request_release=request_release):
+                    repository._save(connection, task)
+        return True
 
     def count_table(self, table: str) -> int:
         allowed = {

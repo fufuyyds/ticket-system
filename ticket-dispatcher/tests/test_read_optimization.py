@@ -293,3 +293,28 @@ def test_revenue_snapshot_reuses_navigation_audit_rows(monkeypatch):
     payload = xianyu.xianyu_cached_revenue_snapshot(_request(user), audit=audit)
 
     assert payload["orders"][0]["order_id"] == "1234567890123456789"
+
+
+def test_task_heartbeat_snapshot_is_scoped_and_commands_read_fresh(monkeypatch):
+    from types import SimpleNamespace
+    from src import api, read_cache
+    from src.bus import InMemoryBus
+    from src.clock import FakeClock
+
+    clock = FakeClock(100)
+    bus = InMemoryBus()
+    monkeypatch.setattr(api, "_bus", bus)
+    monkeypatch.setattr(api, "_heartbeat_snapshots", read_cache.ReadSnapshotCache(max_entries=2))
+    monkeypatch.setattr(read_cache, "time", SimpleNamespace(monotonic=clock.now))
+    tasks = [{"worker_id": "a"}]
+    bus.heartbeat("a", {"status": "idle"})
+    bus.heartbeat("b", {"status": "paused"})
+    snapshot = api._public_task_worker_snapshot(tasks, cached=True)
+    snapshot["a"]["status"] = "offline"
+    bus.heartbeat("a", {"status": "busy"})
+    assert api._public_task_worker_snapshot(tasks, cached=True)["a"]["status"] == "idle"
+    assert api._public_task_worker_snapshot(tasks)["a"]["status"] == "busy"
+    other = api._public_task_worker_snapshot([{"worker_id": "b"}], cached=True)
+    assert set(other) == {"b"}
+    clock.advance(0.51)
+    assert api._public_task_worker_snapshot(tasks, cached=True)["a"]["status"] == "busy"

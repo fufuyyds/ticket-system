@@ -26,7 +26,7 @@ test('审计页使用后端完整生命周期而不是仅取最近结果', () =>
   const api = source('src/api.js')
 
   assert.match(scheduler, /api\.navigationBootstrap\(\['audit'\]\)/)
-  assert.match(api, /navigationBootstrap:\s*parts => get\(`\/admin\/navigation-bootstrap\?parts=/)
+  assert.match(api, /navigationBootstrap:\s*\(parts, revenueCursor\)[\s\S]*?get\(`\/admin\/navigation-bootstrap\?/)
   assert.match(scheduler, /const results = Array\.isArray\(audit\.results\)/)
   assert.match(scheduler, /applyAuditSnapshot\(this, \{ results, applications \}\)/)
   for (const stage of ['抢票申请', '进程已启动', '已结束执行', '抢票成功']) {
@@ -49,7 +49,7 @@ test('总抢票申请合并用户端与管理端提交并同步各层级文案',
   assert.match(page, /campaign\.applications/)
   assert.doesNotMatch(page, /已分配任务|<span>已分配<\/span>/)
   assert.match(scheduler, /const applications = Array\.isArray\(audit\.applications\)/)
-  assert.match(api, /navigationBootstrap:\s*parts => get\(`\/admin\/navigation-bootstrap\?parts=/)
+  assert.match(api, /navigationBootstrap:\s*\(parts, revenueCursor\)[\s\S]*?get\(`\/admin\/navigation-bootstrap\?/)
   assert.match(scheduler, /applyAuditSnapshot\(this, \{ results, applications \}\)/)
 })
 

@@ -151,3 +151,45 @@ deploy/redeploy-worker.sh user@worker-host
   `dryrun` 仅用于验证。每台 worker 固定一种 program，调度器会拒绝跨工具派单。
 - **Biliticket**：只支持 Linux，运行目录中必须同时保留 `bili.bin` 及其同目录动态库；
   当前版本仅支持实名非邮寄票。
+
+## 单机拆分部署
+
+在同一台 Linux 主机上使用外部 Redis、相同的配置目录和相同的状态数据库。生产环境使用 PostgreSQL。将 `/etc/ticket-dispatcher/api.env` 中的 `TICKET_SPLIT_SERVICES` 设为 `1`，并设置 `REDIS_HOST`。默认值 `0` 保留合并模式。
+
+| 服务 | 职责 | 本机端口 |
+| --- | --- | --- |
+| `ticket-dispatcher` | 网站、登录、申请、审批入队 | 8000 |
+| `ticket-dispatcher-core@results` | B 站订单核对、CPP 回执、结果通知 | 无 |
+| `ticket-dispatcher-core@logs` | 日志及运行事件入库，把日志中的成功信号交给结果队列 | 无 |
+| `ticket-dispatcher-core@stream` | 日志查询和两个平台的实时连接 | 8011 |
+| `ticket-dispatcher-core@cloud` | 云端启动包、B 站激活、重新派发、停机和释放、CPP 任务操作与自动释放 | 8012 |
+| `ticket-dispatcher-provisioner`、`ticket-dispatcher-cpp-provisioner` | 两个平台各自的建机队列 | 无 |
+
+先在没有运行任务时执行 `deploy/install-api-service.sh`。验证各服务已启动后，使用原域名和证书参数运行 `deploy/install-public-gateway.sh`。已有定制网关的部署只合并模板中的分流规则，保留原有域名、证书、限流和静态资源路径。仅通过 Nginx 对外提供访问。网站和实时进程共用管理端鉴权库，登录生成的实时连接凭证有效期为 30 秒，只可消费一次。
+
+单独重启网站使用 `systemctl restart ticket-dispatcher`，其余进程独立运行。修改共用代码或配置时也应逐个重启受影响的服务。各角色仅运行一个实例，锁文件位于配置目录的 `runtime/services`。本机文件锁无法协调多台主机。
+
+```bash
+systemctl status ticket-dispatcher-core@{results,logs,stream,cloud}
+journalctl -u ticket-dispatcher-core@results -n 30
+for port in 8000 8011 8012; do curl -fsS "http://127.0.0.1:$port/readyz"; done
+```
+
+检查 Redis 中 `ts:results`、`ts:order_hints` 和 `ts:persistence_events` 三个流的消费组。持续增长的 lag 或 pending 表示对应服务消费滞后或写入失败。查看对应服务日志，修复后重启该服务，保留原消费组以便重放。云服务从任务记录恢复待释放实例。HTTP 就绪探针仅检查网站或对应接口的数据库依赖。
+
+回退时先将开关改为 `0`，让网关恢复到 8000，再运行 API 安装脚本。脚本会先停用四个独立服务，再重启合并服务。手工部署也应遵循此顺序，避免两个进程争用同一消费组。
+
+### 日志订阅与恢复
+
+- 结果服务优先读取 `ts:order_hints` 的 B 站成功提示，真实执行结果仍走 `ts:results`。提示不能代替账号订单核对。归档服务按原始顺序写入 `ts:persistence_events` 中的日志和输出完成标记。重试按事件标识与行序号去重。
+- 无人查看的普通日志按节点编号错峰，每台节点的时间阈值在 3.5 到 5 秒之间，行数阈值在 32 到 40 行之间，达到任一阈值就上报。关键输出、实时订阅和任务结束时立即上报。正常停机也会排空缓存。节点被强制销毁或故障断电时，尚未上传的普通输出可能丢失。
+- 管理端按实例加载最近 300 行，上翻按行号向前查询。前台每 30 秒按行号补查并续订 45 秒，断线时每 3 秒补查。隐藏或离开页面时停止请求并取消该连接的日志推送，节点在最后一份订阅到期后恢复批量模式。
+- 更新时先启动结果和归档服务，再更新实时接口、云端分发包和管理端。旧版节点沿用原始归档识别逻辑。保留未消费的流，避免重置消费组。
+
+
+### 节点状态和订单核对
+
+- B 站和 CPP 等待云节点上线时只读取对应节点的心跳。B 站任务列表按节点集合复用 0.5 秒的心跳快照，每个进程最多保留 16 组。派发、释放和订单确认直接读取所需心跳。
+- 新版 Worker 连续空闲后，默认轮询间隔从 0.3 秒逐步增加到最长 1 秒。接到任务、控制指令或等待输出上报时恢复原频率，心跳间隔仍为 1.5 秒。已有节点需要更新程序并重启才会生效。
+- 结果服务通过 `BILITICKET_ORDER_WORKERS` 设置查单并发，默认 6，范围 1 到 12，无效值回退到 6。执行中和预排的查询合计最多为并发数的两倍。修改后重启结果服务，合并部署则重启 API。
+- 每轮回收查单结果后，按应查时间补位。同一任务未查到时，至少间隔 3 秒再查，发现窗口 15 分钟。严格匹配后停止重复查单，合并读取日志完成标记和对应节点心跳。保留结构化成功记录满 15 秒的兜底规则，单凭日志提示不能确认订单。

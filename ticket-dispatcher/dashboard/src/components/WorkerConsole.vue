@@ -411,6 +411,10 @@
                   <dd :title="rowXianyu(row)">{{ rowXianyu(row) }}</dd>
                 </div>
               </dl>
+              <div v-if="successfulPeers.get(row.task?.task_id)?.length" class="sibling-success-notice" role="status" :title="successfulPeers.get(row.task.task_id).map(task => task.username || task.account_id).join('、')">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                <div><strong>已有其他账号成功</strong><span>{{ successfulPeers.get(row.task.task_id).map(task => task.username || task.account_id).join('、') }}</span></div>
+              </div>
               <div class="card-actions">
                 <button
                   v-if="canApprove(row)"
@@ -472,9 +476,9 @@
             <div>
               <h2>实时日志</h2>
             </div>
-            <span class="tag tag-running">{{ logFor ? '实时订阅' : '未选择' }}</span>
+            <span class="tag tag-running">{{ !logFor ? '未选择' : logFailed ? '同步重试中' : logHistory ? '历史日志' : logConnected ? '实时订阅' : '轮询同步' }}</span>
           </div>
-          <div ref="logPre" class="live-log-output" role="log" aria-live="polite">
+          <div ref="logPre" class="live-log-output" @scroll.passive="onLogScroll" role="log" aria-live="polite">
             <template v-for="(segment, index) in logSegments" :key="`${segment.type}-${index}`">
               <span v-if="segment.type === 'text'" class="live-log-text">{{ segment.text }}</span>
               <svg
@@ -495,6 +499,9 @@
               <input type="checkbox" v-model="logAutoScroll" @change="onLogAutoScrollChange" />
               自动滚动
             </label>
+            <button v-if="moreHistory" class="btn small" type="button" :disabled="historyBusy" @click="loadOlder">
+              {{ historyBusy ? '加载中…' : '更早日志' }}
+            </button>
             <button class="btn small" type="button" @click="clearLogs(logFor)" :disabled="!logFor">清空</button>
           </div>
         </aside>
@@ -703,16 +710,22 @@ import PageHeader from './PageHeader.vue'
 import { ref, computed, watch, nextTick, onMounted, onUnmounted, onActivated, onDeactivated } from 'vue'
 import { formatWorkerLogSegments } from '../terminalLog'
 import { selectWorkerLogSnapshot } from '../logSnapshot'
+import { useLogFeed } from '../useLogFeed.js'
+import { cppWorkerLogEntries } from '../cppWorkerLogAdapter.js'
 import { BULK_APPROVAL_CONCURRENCY, runWithConcurrency } from '../concurrency'
 import { ticketTargetText } from '../ticketDisplay'
 import { taskCardSubtext } from '../taskCardHeader.js'
+import { successfulSiblingTasks } from '../bookingDemand.js'
 import { isTicketSelectable as ticketOptionSelectable } from '../ticketAvailability'
 import { ALL_INSTANCE_OWNERS, filterInstanceRowsByOwner, instanceRowOwnerId } from '../instanceOwnerFilter'
 import { filterInstanceRowsByKeyword } from '../instanceSearch'
 import {
+  appendArchivedSuccessCards,
   applyPendingPublicTaskApprovals,
   applyPendingPublicTaskPrograms,
+  indexPublicTaskRunEvents,
   mergePublicTaskSnapshot,
+  publicTaskHasStarted,
 } from '../publicTaskSnapshot'
 import { summarizeWorkerCapacity } from '../workerCapacity'
 import {
@@ -748,6 +761,8 @@ const props = defineProps({
   cppSnapshot: { type: Object, default: null },
   cppRefresh: { type: Function, default: null },
   cppTaskAction: { type: Function, default: null },
+  cppLogConnected: Boolean,
+  cppSelectLog: { type: Function, default: null },
   cppTaskLogs: { type: Function, default: null },
   cppWorkerLogs: { type: Object, default: null },
   cppUpdateWorkerLogs: { type: Function, default: null },
@@ -766,6 +781,38 @@ const list = computed(() => Object.entries(props.cppConsole ? (props.cppSnapshot
   .map(([id, w]) => ({ worker_id: id, ...w }))
   .sort((a, b) => a.worker_id.localeCompare(b.worker_id)))
 const publicTasks = ref(Array.isArray(props.cppConsole ? props.cppSnapshot?.tasks : store.publicTasks) ? [...(props.cppConsole ? props.cppSnapshot.tasks : store.publicTasks)] : [])
+const publicTaskRunEvents = computed(() => indexPublicTaskRunEvents(store.events))
+const archivedSuccessTasks = ref([])
+let archivedSuccessLoadedAt = 0
+let archivedSuccessRequest = 0
+let archivedSuccessLoading = false
+let consoleArchiveActive = true
+const displayedPublicTasks = computed(() => props.cppConsole
+  ? publicTasks.value
+  : appendArchivedSuccessCards(publicTasks.value, archivedSuccessTasks.value))
+async function loadArchivedSuccesses() {
+  if (props.cppConsole || !consoleArchiveActive || !auth.authenticated.value || archivedSuccessLoading || Date.now() - archivedSuccessLoadedAt < 90000) return
+  const request = ++archivedSuccessRequest
+  archivedSuccessLoading = true
+  try {
+    const result = await api.archivedPublicSuccesses()
+    if (request !== archivedSuccessRequest) return
+    archivedSuccessTasks.value = result.tasks || []
+    archivedSuccessLoadedAt = Date.now()
+  } catch (error) {
+    if (request === archivedSuccessRequest) taskError.value = error.message || '历史成功申请读取失败'
+  } finally {
+    if (request === archivedSuccessRequest) archivedSuccessLoading = false
+  }
+}
+watch([() => auth.state.user?.id, auth.perspective], () => {
+  archivedSuccessRequest++
+  archivedSuccessTasks.value = []
+  archivedSuccessLoadedAt = 0
+  archivedSuccessLoading = false
+  loadArchivedSuccesses()
+})
+const successfulPeers = computed(() => successfulSiblingTasks(publicTasks.value))
 const workerCapacity = computed(() => summarizeWorkerCapacity(list.value, publicTasks.value))
 // 删除或拒绝接口成功后，该任务在本页生命周期内必然不可见。
 // 记录已移除的任务，避免并发中的旧列表请求或 WebSocket 刷新把卡片短暂加回。
@@ -836,7 +883,7 @@ const instanceRows = computed(() => {
   // 任务尚未完成首次同步时不能把云 Worker 当成独立实例渲染，否则任务到达后会整卡跳变。
   if (!taskLoaded.value) return []
   const usedWorkers = new Set()
-  const rows = publicTasks.value.map(task => {
+  const rows = displayedPublicTasks.value.map(task => {
     const liveWorker = task.worker_id ? list.value.find(w => w.worker_id === task.worker_id) : null
     // 任务接口中的 task.worker 与 task.status 来自同一份后端快照，优先使用它；
     // 避免另一条 /workers 请求的新旧心跳覆盖任务状态后造成卡片来回闪变。
@@ -855,7 +902,7 @@ const instanceRows = computed(() => {
 })
 const instanceOwnerOptions = computed(() => mergeOwnerDirectory(
   instanceOwners.value,
-  publicTasks.value,
+  displayedPublicTasks.value,
   auth.state.user,
 ))
 // 代理下拉展示的是当前活动/开抢批次内的申请数，而不是账号数或全量历史申请数。
@@ -892,7 +939,8 @@ const releasableCloudTasks = computed(() => bulkScopedInstances.value
   .map(row => row.task)
   .filter(task => {
     const cloud = task.cloud || {}
-    return Boolean(canManageRow({ task }) && cloud.instance_id && !cloud.released_at)
+    return Boolean(canManageRow({ task }) && cloud.instance_id && !cloud.released_at
+      && (!cloud.release_requested_at || cloud.release_state === 'failed'))
   }))
 const normalizedInstanceSearchKeyword = computed(() => instanceSearchKeyword.value.trim())
 const keywordScopedInstances = computed(() => filterInstanceRowsByKeyword(
@@ -925,10 +973,10 @@ const instanceOwnerSummary = computed(() => {
     ? `，匹配 ${keywordScopedInstances.value.length} 条`
     : ''
   if (!canViewTeam.value) {
-    return `当前代理共 ${publicTasks.value.length} 条申请${searchSummary}`
+    return `当前代理共 ${displayedPublicTasks.value.length} 条申请${searchSummary}`
   }
   if (instanceOwnerFilter.value === ALL_INSTANCE_OWNERS) {
-    return `正在查看全部代理，共 ${publicTasks.value.length} 条申请${searchSummary}`
+    return `正在查看全部代理，共 ${displayedPublicTasks.value.length} 条申请${searchSummary}`
   }
   const ownerName = selectedInstanceOwner.value?.username || '所选代理'
   return `正在查看 ${ownerName}，共 ${ownerTaskCount(instanceOwnerFilter.value)} 条申请${searchSummary}`
@@ -1209,6 +1257,7 @@ function dismissPublicTask(taskId) {
 }
 
 async function refreshConsole() {
+  loadArchivedSuccesses()
   if (consoleRefreshing.value) return
   consoleRefreshing.value = true
   try {
@@ -1543,6 +1592,8 @@ async function releaseAllInstances() {
     await refreshConsole()
     taskError.value = !result.requested
       ? '当前没有可释放的云服务器。'
+      : Number.isInteger(result.queued)
+      ? `已登记 ${result.queued} 台待释放${result.already_pending ? `，另有 ${result.already_pending} 台已在处理中` : ''}。后台将分批释放。`
       : result.failed
       ? `已提交 ${result.released} 台释放请求，${result.failed} 台失败。`
       : `已提交 ${result.released} 台云服务器的释放请求。`
@@ -1588,8 +1639,34 @@ const detailResult = computed(() => {
 })
 
 const logFor = ref('')           // 查看实时日志的 worker_id（空 = 不显示）
-const logAutoScroll = ref(true)
 const logClearedAt = ref({})
+const logConnected = computed(() => props.cppConsole ? props.cppLogConnected : store.connected)
+const currentLogs = id => (props.cppConsole ? props.cppWorkerLogs?.[id] : store.workerLogs[id]) || []
+const {
+  logPre, logAutoScroll, history: logHistory, moreHistory, historyBusy, failed: logFailed,
+  onLogScroll, onLogAutoScrollChange, loadOlder, resetView, sync: syncLogs,
+} = useLogFeed({
+  worker: logFor,
+  connected: logConnected,
+  clearedAt: logClearedAt,
+  current: currentLogs,
+  select(id) {
+    if (props.cppConsole) props.cppSelectLog?.(id)
+    else store.wsClient?.setLogWorker(id)
+  },
+  async read(id, cursor) {
+    if (!props.cppConsole) return api.workerRecentLogs(id, cursor)
+    const task = instanceRows.value.find(row => rowWorkerId(row) === id)?.task
+    if (!task || !props.cppTaskLogs) throw new Error('等待实例同步')
+    const payload = await props.cppTaskLogs(task.task_id, cursor)
+    if ('has_more' in payload) return payload
+    return { lines: selectWorkerLogSnapshot(currentLogs(id), payload.lines) }
+  },
+  update(id, lines) {
+    if (props.cppConsole) props.cppUpdateWorkerLogs?.(id, lines)
+    else store.workerLogs[id] = lines
+  },
+})
 const selectedLogIsBiliticket = computed(() => {
   if (!logFor.value) return false
   const row = instanceRows.value.find(x => rowWorkerId(x) === logFor.value)
@@ -1600,9 +1677,8 @@ const selectedLogIsBiliticket = computed(() => {
 const logSegments = computed(() => {
   if (!taskLoaded.value) return [{ type: 'text', text: '（正在同步实例任务，完成后显示对应日志。）' }]
   if (!logFor.value) return [{ type: 'text', text: '（未选择实例。点击左侧卡片的“日志”按钮后，这里会显示对应 worker 的实时黑盒输出。）' }]
-  const buf = props.cppConsole
-    ? (props.cppWorkerLogs?.[logFor.value] || [])
-    : (store.workerLogs[logFor.value] || [])
+  const entries = logHistory.value || currentLogs(logFor.value)
+  const buf = props.cppConsole ? cppWorkerLogEntries({ lines: entries.map(row => row.line) }) : entries
   if (!buf.length) return [{ type: 'text', text: '（暂无日志。worker 拉起黑盒后实时输出会出现在这里。）' }]
   return formatWorkerLogSegments(buf, selectedLogIsBiliticket.value)
 })
@@ -1617,6 +1693,7 @@ const logTailRevision = computed(() => {
 })
 function clearLogs(id) {
   if (!id) return
+  resetView()
   logClearedAt.value = { ...logClearedAt.value, [id]: Date.now() / 1000 }
   if (props.cppConsole) props.cppUpdateWorkerLogs?.(id, [])
   else store.workerLogs[id] = []
@@ -2227,63 +2304,8 @@ watch(() => manualForm.value.sku_id, () => {
   if (Number(manualForm.value.count || 1) > manualLimit.value) manualForm.value.count = manualLimit.value
 })
 
-async function loadRecentLogs(workerId) {
-  if (!workerId) return
-  try {
-    const cppTask = props.cppConsole
-      ? instanceRows.value.find(row => rowWorkerId(row) === workerId)?.task
-      : null
-    if (props.cppConsole && (!cppTask || !props.cppTaskLogs)) return
-    const r = props.cppConsole
-      ? await props.cppTaskLogs(cppTask.task_id)
-      : await api.workerRecentLogs(workerId, 1000)
-    const cutoff = logClearedAt.value[workerId] || 0
-    const lines = (r.lines || []).filter(line => !line.ts || line.ts > cutoff)
-    const current = props.cppConsole
-      ? (props.cppWorkerLogs?.[workerId] || [])
-      : (store.workerLogs[workerId] || [])
-    const next = selectWorkerLogSnapshot(current, lines)
-    if (next !== current) {
-      if (props.cppConsole) props.cppUpdateWorkerLogs?.(workerId, next)
-      else store.workerLogs[workerId] = next
-    }
-  } catch { /* ignore */ }
-}
-
-const logPre = ref(null)
 watch(logTailRevision, () => {
-  if (!logAutoScroll.value) return
-  nextTick(() => { if (logPre.value) logPre.value.scrollTop = logPre.value.scrollHeight })
-})
-
-function onLogAutoScrollChange() {
-  if (!logAutoScroll.value) return
-  nextTick(() => { if (logPre.value) logPre.value.scrollTop = logPre.value.scrollHeight })
-}
-
-// 日志按需订阅：打开面板时注册 watch（续期 TTL），关闭时停止。
-// RedisBus 下 worker 仅在被 watch 时才推 worker_log（100 个 worker 不再同时洪流）；
-// InMemoryBus 恒推（no-op），不影响单机开发。
-let _watchTimer = null
-let _recentLogTimer = null
-function stopLogTimers() {
-  if (_watchTimer) { clearInterval(_watchTimer); _watchTimer = null }
-  if (_recentLogTimer) { clearInterval(_recentLogTimer); _recentLogTimer = null }
-}
-
-async function refreshSelectedLog(workerId = logFor.value) {
-  if (!workerId) return
-  if (!props.cppConsole) api.workerWatchLogs(workerId, 12).catch(() => {})
-  await loadRecentLogs(workerId)
-}
-
-watch(logFor, (to) => {
-  stopLogTimers()
-  if (to) {
-    refreshSelectedLog(to)
-    if (!props.cppConsole) _watchTimer = setInterval(() => api.workerWatchLogs(to, 12).catch(() => {}), 5000)
-    _recentLogTimer = setInterval(() => loadRecentLogs(to), 2000)
-  }
+  if (logAutoScroll.value) onLogAutoScrollChange()
 })
 
 watch(filteredInstances, (rows) => {
@@ -2328,8 +2350,8 @@ async function toggleCloudInstance(row) {
 function openLogs(row) {
   const workerId = rowWorkerId(row)
   if (!workerId) return
-  logFor.value = workerId
-  refreshSelectedLog(workerId)
+  if (logFor.value === workerId) syncLogs()
+  else logFor.value = workerId
 }
 
 function rowWorkerId(row) {
@@ -2359,8 +2381,17 @@ function normalizedStatus(row) {
   return row.worker?.status || 'submitted'
 }
 
+function rowHasStarted(row) {
+  if (props.cppConsole || !row.task?.worker_id) return false
+  const liveWorker = store.workers[row.task.worker_id]
+  const heartbeat = Number(liveWorker?.ts || 0) >= Number(row.worker?.ts || 0)
+    ? liveWorker || row.worker
+    : row.worker
+  return publicTaskHasStarted(row.task, heartbeat, publicTaskRunEvents.value)
+}
+
 function rowStatus(row) {
-  if (row.task) return taskStatus(row.task)
+  if (row.task) return rowHasStarted(row) ? '进行中' : taskStatus(row.task)
   return statusTxt(row.worker)
 }
 
@@ -2369,6 +2400,7 @@ function instanceName(row) {
 }
 
 function instanceSubtext(row) {
+  if (row.task?.archive_only) return `${taskCardSubtext(row.task)} · 历史归档`
   if (row.task) return taskCardSubtext(row.task)
   if (row.worker?.worker_id) return row.worker.worker_id
   return '实例已关闭'
@@ -2386,10 +2418,12 @@ function toolName(program) {
 }
 
 function programLabel(row) {
+  if (row.task?.archive_only && !row.task.program) return '未记录'
   return toolName(row.task ? taskProgram(row.task) : String(row.worker?.program || 'bhyg').toLowerCase())
 }
 
 function canManageRow(row) {
+  if (row.task?.archive_only) return false
   if (isSuperAdmin.value) return true
   const ownerId = row.task?.owner_admin_id ?? row.worker?.owner_admin_id
   return String(ownerId ?? '') === String(auth.state.user?.id ?? '')
@@ -2424,6 +2458,7 @@ function rowStateClass(row) {
 }
 
 function rowTitle(row) {
+  if (rowHasStarted(row)) return 'Worker 已启动当前任务。'
   if (row.task?.worker_missing) return 'Worker 暂未连接，任务记录会保留。'
   return row.worker ? statusTitle(row.worker) : ''
 }
@@ -2478,6 +2513,12 @@ function rowXianyu(row) {
 }
 
 function taskStatus(t) {
+  const cloud = t.cloud || {}
+  if (cloud.release_requested_at && !cloud.released_at) {
+    return cloud.release_state === 'failed' ? '释放失败'
+      : cloud.release_state === 'queued' ? '等待释放' : '释放中'
+  }
+  if (cloud.released_at && t.status === 'terminated') return '已释放'
   if (t.status === 'success') return t.order_id ? `成功 ${t.order_id}` : '成功'
   if (t.status === 'failed') return `失败 ${t.reason || ''}`
   if (t.status === 'pending_review' || t.status === 'submitted') return '待审核'
@@ -2545,7 +2586,8 @@ function canDispatch(row) {
 
 function canReleaseCloud(row) {
   const cloud = row.task?.cloud || {}
-  return Boolean(canManageRow(row) && row.task && cloud.instance_id && !cloud.released_at && !cloud.release_requested_at)
+  return Boolean(canManageRow(row) && row.task && cloud.instance_id && !cloud.released_at
+    && (!cloud.release_requested_at || cloud.release_state === 'failed'))
 }
 
 function canDeleteTaskRecord(row) {
@@ -2610,28 +2652,25 @@ onMounted(() => {
   document.addEventListener('pointerdown', onConsolePointerdown, true)
   loadPublicTasks({ silent: props.cppConsole ? Boolean(props.cppSnapshot?.loaded) : false })
   loadInstanceOwners()
+  loadArchivedSuccesses()
 })
 onActivated(() => {
+  consoleArchiveActive = true
+  loadArchivedSuccesses()
   taskRefreshCoordinator.start()
   if (!campaignClockTimer) campaignClockTimer = setInterval(() => { campaignClock.value = Date.now() }, 1000)
-  if (logFor.value) {
-    stopLogTimers()
-    refreshSelectedLog(logFor.value)
-    if (!props.cppConsole) _watchTimer = setInterval(() => api.workerWatchLogs(logFor.value, 12).catch(() => {}), 5000)
-    _recentLogTimer = setInterval(() => loadRecentLogs(logFor.value), 2000)
-  }
 })
 onDeactivated(() => {
+  consoleArchiveActive = false
   taskRefreshCoordinator.stop()
   if (campaignClockTimer) { clearInterval(campaignClockTimer); campaignClockTimer = null }
-  stopLogTimers()
 })
 onUnmounted(() => {
+  archivedSuccessRequest++
   document.removeEventListener('keydown', onConsoleKeydown)
   document.removeEventListener('pointerdown', onConsolePointerdown, true)
   taskRefreshCoordinator.stop()
   if (campaignClockTimer) clearInterval(campaignClockTimer)
-  stopLogTimers()
 })
 </script>
 
@@ -3158,6 +3197,22 @@ onUnmounted(() => {
   border-color: rgba(36,87,214,.32);
   box-shadow: 0 16px 36px rgba(32,54,86,.1);
 }
+.sibling-success-notice {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 4px 7px;
+  border: 1px solid rgba(13,148,136,.2);
+  border-radius: 7px;
+  background: rgba(13,148,136,.07);
+  color: #0f766e;
+}
+.sibling-success-notice svg { flex: 0 0 12px; width: 12px; height: 12px; fill: none; stroke: currentColor; stroke-width: 2; }
+.sibling-success-notice div { display: flex; align-items: center; gap: 5px; min-width: 0; }
+.sibling-success-notice strong { flex-shrink: 0; font-size: 11px; font-weight: 500; line-height: 1.4; white-space: nowrap; }
+.sibling-success-notice span { min-width: 0; font-size: 11px; line-height: 1.4; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sibling-success-notice span::before { content: '· '; }
 .instance-card.active {
   border-color: rgba(36,87,214,.48);
   background:

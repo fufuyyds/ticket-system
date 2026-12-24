@@ -36,6 +36,7 @@ class Executor:
         self.max_slots = max_slots
         self.clock = clock or DEFAULT_CLOCK
         self._slots: dict[str, _Slot] = {}   # job_id -> Slot
+        self._cancelled_output = []
         self._done: list = []                 # [(job, AttemptResult)] 等待被 worker 取走
 
     @property
@@ -108,7 +109,7 @@ class Executor:
                 done.append((slot.job, result))
                 to_remove.append(job_id)
         # 移除已完成 slot 前，最后一次 drain 剩余日志（成功后的尾行不会被下次 drain_output 收到）
-        final_lines = []
+        final_lines = self.take_cancelled_output()
         for jid in to_remove:
             slot = self._slots.get(jid)
             if slot:
@@ -141,6 +142,10 @@ class Executor:
                 out.append((slot.job, lines))
         return out
 
+    def take_cancelled_output(self) -> list:
+        lines, self._cancelled_output = self._cancelled_output, []
+        return lines
+
     def cancel(self, job_id: str, graceful: bool = True,
                reason: str = "cancelled", detail: str = "") -> bool:
         """主动取消一个在飞任务。返回 True 表示找到并取消。
@@ -153,6 +158,12 @@ class Executor:
         if slot is None:
             return False
         slot.driver.cancel(slot.handle, graceful=graceful)
+        try:
+            lines = slot.driver.new_output(slot.handle)
+            if lines:
+                self._cancelled_output.append((slot.job, lines))
+        except Exception as exc:
+            log.warning("取消时读取尾部日志失败: %s", exc)
         slot.driver.cleanup(slot.handle)
         self._done.append((slot.job, AttemptResult(
             job_id=job_id, task_id=slot.job.task_id, worker_id=slot.job.worker_id,

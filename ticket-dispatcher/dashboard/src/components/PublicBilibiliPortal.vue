@@ -315,16 +315,17 @@
             <h2>查询或更新票种信息</h2>
           </div>
         </div>
-        <div class="form-line lookup-search-line">
+        <div class="form-line lookup-search-line" :class="{ 'account-lookup': token }">
           <input
+            v-if="!token"
             v-model="lookupPhone"
             class="input"
             inputmode="tel"
             placeholder="输入B站绑定手机号"
             aria-label="B站登录账号绑定手机号"
           />
-          <button class="btn small" type="button" @click="queryTasks" :disabled="lookupLoading || !lookupPhone">
-            {{ lookupLoading ? '查询中' : '查询' }}
+          <button class="btn small" type="button" @click="queryTasks" :disabled="lookupLoading || (!token && !lookupPhone)">
+            {{ lookupLoading ? '查询中' : token ? '查询我的配置' : '查询' }}
           </button>
         </div>
         <p v-if="lookupMsg && !selectedLookupTask" class="msg" :class="lookupOk ? 'ok' : 'err'">{{ lookupMsg }}</p>
@@ -433,7 +434,7 @@
 </template>
 
 <script setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { api, publicGeetestScriptUrl } from '../publicApi'
 import { loadGeetestBootstrap } from '../geetestLoader'
 import { isTicketSelectable } from '../ticketAvailability'
@@ -1277,24 +1278,37 @@ function taskBuyerText(task) {
 }
 
 async function queryTasks() {
+  const lookupToken = token.value
   lookupLoading.value = true
   lookupMsg.value = ''
   lookupOk.value = false
+  lookupTasks.value = []
   selectedLookupTaskId.value = ''
   updateSuccessMsg.value = ''
   try {
-    const r = await api.publicQueryTasks(lookupPhone.value.trim())
+    const r = await api.publicQueryTasks(lookupPhone.value.trim(), lookupToken)
+    if (token.value !== lookupToken) return
     lookupTasks.value = r.tasks || []
     lookupOk.value = true
-    lookupMsg.value = lookupTasks.value.length ? `查询到 ${lookupTasks.value.length} 个抢票配置` : '没有查询到可更新的抢票配置'
+    lookupMsg.value = lookupTasks.value.length
+      ? `查询到 ${lookupTasks.value.length} 个抢票配置`
+      : lookupToken ? '当前 B 站账号没有可更新的配置' : '未通过完整手机号找到配置。扫码提交过的配置，请登录原 B 站账号后查询。'
     if (lookupTasks.value.length) await selectLookupTask(lookupTasks.value[0])
   } catch (e) {
+    if (token.value !== lookupToken) return
     lookupTasks.value = []
     lookupMsg.value = e.message || String(e)
   } finally {
     lookupLoading.value = false
   }
 }
+
+watch(token, () => {
+  lookupTasks.value = []
+  selectedLookupTaskId.value = ''
+  lookupMsg.value = ''
+  updateSuccessMsg.value = ''
+})
 
 async function selectLookupTask(task) {
   selectedLookupTaskId.value = task.task_id
@@ -1346,7 +1360,8 @@ async function updateTask() {
   const updateCount = configOrderCount(editConfig.value, idBind)
   const payload = {
     authorization_token: authorizationToken.value,
-    phone: lookupPhone.value.trim(),
+    token: token.value,
+    phone: token.value ? '' : lookupPhone.value.trim(),
     task_id: selectedLookupTask.value.task_id,
     xianyu_order_id: updateXianyuOrder.value.trim(),
     project_id: Number(projectId.value || selectedLookupTask.value.project_id || 0),
@@ -2001,6 +2016,8 @@ h4 { font-size: 14px; line-height: 1.3; }
   overflow-wrap: anywhere;
 }
 .lookup-search-line { margin-top: 10px; }
+.lookup-search-line.account-lookup { grid-template-columns: 1fr; }
+.account-lookup .btn { justify-self: start; }
 .lookup-edit { margin-top: 12px; }
 .lookup-config { margin-top: 12px; }
 .task-tabs {

@@ -488,7 +488,10 @@ async def _refresh_buyer_list(account_id: str):
                 _bus.publish({"type": "account_refreshed", "account_id": account_id})
             return {"error": message, "buyers": []}
         return {"error": str(exc), "buyers": []}
-    buyers = [_buyer_view(b) for b in (data.get("data", {}).get("list", []))]
+    try:
+        buyers = _buyers_from_payload(data)
+    except RuntimeError as exc:
+        return {"error": str(exc), "buyers": []}
     current_buyers = [_buyer_view(b) for b in (getattr(acc, "buyers", []) or [])]
     changed = current_buyers != buyers
     if changed:
@@ -571,11 +574,31 @@ def _account_profile_fields(nav_data: dict) -> dict:
     return fields
 
 
+def _buyers_from_payload(payload: dict) -> list[dict]:
+    """只有明确返回的列表才能覆盖已有购买人，合法空列表也必须同步。"""
+    data = payload.get("data")
+    if not isinstance(data, dict) or not isinstance(data.get("list"), list):
+        raise RuntimeError("B站购买人接口未返回有效列表")
+    if any(not isinstance(buyer, dict) for buyer in data["list"]):
+        raise RuntimeError("B站购买人接口返回了无效资料")
+    return [_buyer_view(buyer) for buyer in data["list"]]
+
+
+def _invalidate_refreshed_buyer_cache(updates: dict[str, dict]) -> None:
+    """先持久化最新购买人，再移除刷新前的短缓存。"""
+    with _account_refresh_tasks_guard:
+        for account_id, fields in updates.items():
+            if "buyers" in fields:
+                _buyer_list_cache.pop(account_id, None)
+
+
 async def _fetch_account_refresh(
     account_id: str,
     acc,
     client: httpx.AsyncClient,
     semaphore: asyncio.Semaphore,
+    *,
+    refresh_buyers: bool,
 ) -> tuple[str, dict | None, dict]:
     async with semaphore:
         started_at = time.monotonic()
@@ -595,7 +618,9 @@ async def _fetch_account_refresh(
                 headers=nav_headers,
             )
             nav_payload = _upstream_json(nav_response, "登录状态")
-            nav_data = nav_payload.get("data") or {}
+            nav_data = nav_payload.get("data")
+            if not isinstance(nav_data, dict) or not isinstance(nav_data.get("isLogin"), bool):
+                raise RuntimeError("B站登录接口未返回有效的登录状态")
             if not nav_data.get("isLogin"):
                 message = "cookie 已失效，请重新登录"
                 return account_id, {
@@ -607,8 +632,23 @@ async def _fetch_account_refresh(
                 "cookie_status": "valid",
                 "cookie_error": "",
                 "cookie_checked_at": time.time(),
-                **_account_profile_fields(nav_data),
             }
+            if refresh_buyers:
+                fields.update(_account_profile_fields(nav_data))
+                try:
+                    payload = await _request_buyer_payload(client, acc)
+                    fields["buyers"] = _buyers_from_payload(payload)
+                    fields["buyers_checked_at"] = time.time()
+                except Exception as exc:  # noqa: BLE001
+                    message = f"购买人刷新失败：{exc}"
+                    if _is_login_invalid_error(exc):
+                        fields.update(cookie_status="invalid", cookie_error=message)
+                    return account_id, fields, {
+                        "account_id": account_id,
+                        "ok": False,
+                        "error": message,
+                        "duration_ms": int((time.monotonic() - started_at) * 1000),
+                    }
             return account_id, fields, {
                 "account_id": account_id,
                 "ok": True,
@@ -632,7 +672,7 @@ async def _fetch_account_refresh(
 
 @router.post("/account/refresh-all")
 async def account_refresh_all(body: dict, request: Request):
-    """共享连接池并发刷新多个账号，并在全部请求完成后一次落盘。"""
+    """批量核验 Cookie 登录态，并在全部请求完成后一次落盘。"""
     from ..api import (
         _bus,
         _update_account_fields_batch,
@@ -668,7 +708,7 @@ async def account_refresh_all(body: dict, request: Request):
     )
     async with httpx.AsyncClient(timeout=10, limits=limits) as client:
         outcomes = await asyncio.gather(*(
-            _fetch_account_refresh(account_id, account, client, semaphore)
+            _fetch_account_refresh(account_id, account, client, semaphore, refresh_buyers=False)
             for account_id, account in selected.items()
         ))
 
@@ -702,7 +742,7 @@ async def account_refresh_all(body: dict, request: Request):
 
 @router.post("/account/refresh")
 async def account_refresh(body: dict, request: Request):
-    """只校验账号登录态并写回 accounts.yaml。入参 {account_id}。"""
+    """刷新账号登录态和购买人并持久化。入参 {account_id}。"""
     from ..api import _update_account_fields
     account_id = body.get("account_id", "")
     from ..api import require_account_access
@@ -746,37 +786,31 @@ async def account_refresh(body: dict, request: Request):
 async def _refresh_account(account_id: str, acc, sess_data: str):
     from ..api import _bus, _update_account_fields
 
-    started_at = time.monotonic()
-    nav_headers = _account_headers(sess_data)
-    nav = await _account_login_client().get(
-        "https://api.bilibili.com/x/web-interface/nav",
-        headers=nav_headers,
+    _account_id, fields, result = await _fetch_account_refresh(
+        account_id, acc, _account_login_client(), asyncio.Semaphore(1), refresh_buyers=True,
     )
-    ndata = (_upstream_json(nav, "登录状态").get("data") or {})
-    if not ndata.get("isLogin"):
-        _update_account_fields(account_id, {
-            "cookie_status": "invalid",
-            "cookie_error": "cookie 已失效，请重新登录",
-            "cookie_checked_at": time.time(),
-        })
-        return {"error": "cookie 已失效，请重新登录", "logged_in": False}
-    fields = {
-        "cookie_status": "valid", "cookie_error": "", "cookie_checked_at": time.time(),
-        **_account_profile_fields(ndata),
-    }
-    _update_account_fields(account_id, fields)
-    if _bus:
-        _bus.publish({"type": "account_refreshed", "account_id": account_id})
+    if fields:
+        _update_account_fields(account_id, fields)
+        _invalidate_refreshed_buyer_cache({account_id: fields})
+        if _bus:
+            _bus.publish({"type": "account_refreshed", "account_id": account_id})
     log.info(
-        "账号登录态刷新完成: account=%s duration_ms=%d",
+        "账号与购买人刷新完成: account=%s ok=%s duration_ms=%d",
         account_id,
-        int((time.monotonic() - started_at) * 1000),
+        result["ok"],
+        result.get("duration_ms", 0),
     )
+    if not result["ok"]:
+        return {
+            "error": result["error"],
+            "logged_in": bool(fields and fields.get("cookie_status") == "valid"),
+            "account_id": account_id,
+        }
     return {
         "status": "ok",
         "logged_in": True,
         "account_id": account_id,
-        "duration_ms": int((time.monotonic() - started_at) * 1000),
+        "duration_ms": result["duration_ms"],
     }
 
 

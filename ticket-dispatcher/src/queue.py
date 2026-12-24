@@ -55,6 +55,7 @@ class RedisBus(Bus):
         self._worker_hset = "ts:workers"
         self._event_list = "ts:events"
         self._event_channel = "ts:events_pub"
+        self._order_hint_stream = "ts:order_hints"
         self._persistence_event_stream = "ts:persistence_events"
         self._persistence_event_group = "collector"
         self._persistence_event_consumer = "collector"
@@ -68,6 +69,7 @@ class RedisBus(Bus):
     def _ensure_groups(self):
         for stream, group in [
             (self._result_stream, self._result_group),
+            (self._order_hint_stream, self._persistence_event_group),
             (self._persistence_event_stream, self._persistence_event_group),
         ]:
             try:
@@ -292,6 +294,16 @@ class RedisBus(Bus):
         raw = self.redis.hgetall(self._worker_hset)
         return {k: json.loads(v) for k, v in raw.items()}
 
+    def get_workers(self, worker_ids: list[str]) -> dict[str, dict]:
+        """单台 HGET，多台 HMGET。缺失节点沿用原先的离线处理。"""
+        if not worker_ids:
+            return {}
+        if len(worker_ids) == 1:
+            values = [self.redis.hget(self._worker_hset, worker_ids[0])]
+        else:
+            values = self.redis.hmget(self._worker_hset, worker_ids)
+        return {wid: json.loads(raw) for wid, raw in zip(worker_ids, values) if raw is not None}
+
     def forget_worker(self, worker_id: str) -> None:
         self.redis.hdel(self._worker_hset, worker_id)
 
@@ -304,7 +316,9 @@ class RedisBus(Bus):
 
     # ── 事件 ──
     def publish(self, event: dict) -> None:
-        seq = self.redis.incr(self._event_seq_key)
+        worker_log = event.get("type") == "worker_log"
+        live = not worker_log or event.get("realtime", True)
+        seq = self.redis.incr(self._event_seq_key) if live else 0
         data = json.dumps(
             {
                 **event,
@@ -319,9 +333,15 @@ class RedisBus(Bus):
         # 开票瞬间日志洪峰都不会再把尚未落库的尾部日志和完成标记挤出窗口。
         pipe = self.redis.pipeline(transaction=True)
         pipe.xadd(self._persistence_event_stream, {"data": data})
-        pipe.rpush(self._event_list, data)
-        pipe.ltrim(self._event_list, -1000, -1)
+        # 提示与原文同时入队。结果进程不必等归档，完成标记仍严格排在尾行之后。
+        if worker_log and event.get("order_hint"):
+            pipe.xadd(self._order_hint_stream, {"data": data})
+        if live:
+            pipe.rpush(self._event_list, data)
+            pipe.ltrim(self._event_list, -1000, -1)
         pipe.execute()
+        if not live:
+            return
         try:
             self.redis.publish(self._event_channel, data)
         except Exception as e:
@@ -353,6 +373,41 @@ class RedisBus(Bus):
             log.debug("pop_persistence_event redis 异常(保留待重试): %s", exc)
             return None
         return self._decode_persistence_event(rows) if rows else None
+
+    def read_persistence_batch(self, count: int) -> list[tuple[str, dict]]:
+        return self._read_stream_batch(self._persistence_event_stream, count)
+
+    def ack_persistence_batch(self, message_ids: list[str]) -> None:
+        self._ack_stream_batch(self._persistence_event_stream, message_ids)
+
+    def read_order_hints(self, count: int) -> list[tuple[str, dict]]:
+        return self._read_stream_batch(self._order_hint_stream, count)
+
+    def ack_order_hints(self, message_ids: list[str]) -> None:
+        self._ack_stream_batch(self._order_hint_stream, message_ids)
+
+    def _read_stream_batch(self, stream: str, count: int) -> list[tuple[str, dict]]:
+        """按原顺序读取，先恢复重启前仍未确认的消息。"""
+        rows = self.redis.xreadgroup(
+            self._persistence_event_group, self._persistence_event_consumer,
+            {stream: "0"}, count=count,
+        )
+        messages = [item for _, batch in rows for item in batch]
+        if not messages:
+            rows = self.redis.xreadgroup(
+                self._persistence_event_group, self._persistence_event_consumer,
+                {stream: ">"}, count=count,
+            )
+            messages = [item for _, batch in rows for item in batch]
+        return [(message_id, json.loads(fields["data"])) for message_id, fields in messages]
+
+    def _ack_stream_batch(self, stream: str, message_ids: list[str]) -> None:
+        if not message_ids:
+            return
+        with self.redis.pipeline(transaction=True) as pipe:
+            pipe.xack(stream, self._persistence_event_group, *message_ids)
+            pipe.xdel(stream, *message_ids)
+            pipe.execute()
 
     def _decode_persistence_event(self, rows) -> Optional[dict]:
         for _stream_name, messages in rows:

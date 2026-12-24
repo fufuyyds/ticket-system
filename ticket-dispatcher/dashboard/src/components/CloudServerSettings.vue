@@ -28,6 +28,14 @@
 
       <article class="card cloud-create-card">
         <div class="cloud-card-heading"><span class="cloud-section-icon violet" aria-hidden="true"><svg viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01"/></svg></span><div><h3>审批创建配置</h3><p>保存后用于后续审批，已创建的服务器继续使用原账号与地域。</p></div></div>
+        <div v-if="!adding && presetKey" class="cloud-preset-panel">
+          <label class="cloud-field"><span>配置预设</span><UiSelect :model-value="selectedPreset" :options="presetOptions" aria-label="选择配置预设" :disabled="busy" @update:model-value="selectPreset" /></label>
+          <div class="cloud-preset-save">
+            <label class="cloud-field"><span>预设名称</span><input v-model.trim="presetName" type="text" maxlength="60" placeholder="例如：上海、杭州" :disabled="busy"></label>
+            <button class="btn" type="button" :disabled="busy || !presetName" @click="savePreset">{{ presets.some(preset => preset.name === presetName) ? '更新预设' : '保存为预设' }}</button>
+          </div>
+          <p>预设保存在当前浏览器中。选择预设后可核对下方参数，再点击「验证并应用配置」。</p>
+        </div>
         <fieldset :disabled="busy">
           <div class="cloud-fields">
             <label class="cloud-field"><span>地域</span><UiSelect :model-value="form.settings.region_id" :options="fieldOptions('regions', 'region_id')" aria-label="地域" placeholder="请选择地域" :disabled="busy" searchable @update:model-value="changeRegion" /></label>
@@ -44,7 +52,7 @@
           </div>
           <details class="cloud-advanced"><summary>预装运行环境镜像</summary><p>有预装镜像时优先使用；留空时使用基础镜像。</p><div class="cloud-fields"><label class="cloud-field"><span>Biliticket 预装镜像</span><UiSelect v-model="form.settings.biliticket_image_id" :options="imageOptions('biliticket_image_id', '使用基础镜像')" aria-label="Biliticket 预装镜像" :disabled="busy" searchable /></label><label class="cloud-field"><span>CPP 预装镜像</span><UiSelect v-model="form.settings.cppticket_image_id" :options="imageOptions('cppticket_image_id', '使用基础镜像')" aria-label="CPP 预装镜像" :disabled="busy" searchable /></label></div></details>
         </fieldset>
-        <footer class="cloud-save-footer"><p>公网按流量计费；每个审批通过的申请创建一台服务器。</p><div><button class="btn" type="button" :disabled="busy" @click="adding ? toggleNewAccount() : reset()">{{ adding ? '返回当前账号' : '恢复已保存配置' }}</button><button class="btn primary" type="submit" :disabled="busy || !dirty">{{ saving ? '验证并保存中…' : (adding ? '保存并使用此账号' : '验证并保存') }}</button></div></footer>
+        <footer class="cloud-save-footer"><p>公网按流量计费；每个审批通过的申请创建一台服务器。</p><div><button class="btn" type="button" :disabled="busy" @click="adding ? toggleNewAccount() : reset()">{{ adding ? '返回当前账号' : '恢复生效配置' }}</button><button class="btn primary" type="submit" :disabled="busy || !dirty">{{ saving ? '正在验证并应用…' : (adding ? '保存并使用此账号' : '验证并应用配置') }}</button></div></footer>
       </article>
     </form>
     <button v-else class="btn" type="button" :disabled="busy" @click="reload">重新读取配置</button>
@@ -55,16 +63,24 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { api } from '../api'
 import { useSchedulerStore } from '../stores/scheduler'
+import { useAdminAuth } from '../auth'
+import { presetSettings, readCloudPresets, writeCloudPresets } from '../cloudConfigPresets.js'
 import UiSelect from './UiSelect.vue'
 import ManagementSectionHeader from './ManagementSectionHeader.vue'
 import { confirmAction } from '../uiDialog.js'
 
 const store = useSchedulerStore()
+const auth = useAdminAuth()
 const snapshot = ref(null), loading = ref(false), saving = ref(false), optionsLoading = ref(false)
 const adding = ref(false), switching = ref(false), confirming = ref(false)
 const notice = ref(''), noticeType = ref('info')
 const form = reactive({ account_name: '', access_key_id: '', access_key_secret: '', settings: {} })
 const resources = reactive({ regions: [], zones: [], instance_types: [], vswitches: [], security_groups: [], images: [], key_pairs: [], disks: [] })
+const presets = ref([]), selectedPreset = ref(''), presetName = ref('')
+const presetKey = computed(() => auth.state.user?.id && snapshot.value?.account_id
+  ? `ticket-dispatcher:cloud-presets:${auth.state.user.id}:${snapshot.value.account_id}` : '')
+const presetOptions = computed(() => [{ value: '', label: '当前后台配置' },
+  ...presets.value.map(preset => ({ value: preset.name, label: preset.name }))])
 const busy = computed(() => loading.value || saving.value || optionsLoading.value || switching.value || confirming.value)
 const dirty = computed(() => snapshot.value && (adding.value || form.access_key_id || form.access_key_secret || form.account_name !== snapshot.value.account_name || JSON.stringify(form.settings) !== JSON.stringify(snapshot.value.settings)))
 const accountOptions = computed(() => (snapshot.value?.accounts || []).map(account => ({ value: account.id, label: `${account.name}${account.active ? ' · 当前使用' : ''}` })))
@@ -73,7 +89,41 @@ const payload = () => ({ revision: snapshot.value?.revision || '', account_id: s
 function message(text, error = false) { notice.value = text; noticeType.value = error ? 'error' : 'info' }
 function clearResources(...names) { for (const name of names) resources[name] = [] }
 function clearCredentials() { form.access_key_id = ''; form.access_key_secret = '' }
-function reset() { if (!snapshot.value) return; adding.value = false; form.account_name = snapshot.value.account_name; form.settings = { ...snapshot.value.settings }; clearCredentials(); clearResources(...Object.keys(resources)); message('') }
+function reset() { if (!snapshot.value) return; adding.value = false; form.account_name = snapshot.value.account_name; form.settings = { ...snapshot.value.settings }; clearCredentials(); clearResources(...Object.keys(resources)); loadPresets(); message('') }
+function loadPresets() {
+  presets.value = readCloudPresets(globalThis.localStorage, presetKey.value)
+  const current = JSON.stringify(presetSettings(form.settings))
+  selectedPreset.value = presets.value.find(preset => JSON.stringify(preset.settings) === current)?.name || ''
+  presetName.value = selectedPreset.value
+}
+function selectPreset(name) {
+  const preset = presets.value.find(item => item.name === name)
+  if (name && !preset) return
+  selectedPreset.value = name
+  presetName.value = name
+  form.settings = { ...snapshot.value.settings, ...preset?.settings }
+  clearResources(...Object.keys(resources))
+  message('')
+}
+async function savePreset() {
+  if (busy.value || !presetKey.value || !presetName.value) return
+  const name = presetName.value
+  const key = presetKey.value
+  if (presets.value.some(preset => preset.name === name)) {
+    confirming.value = true
+    try {
+      if (!await confirmAction(`将当前表单参数保存到预设「${name}」？`, { title: '更新配置预设', confirmText: '更新' })) return
+    } finally { confirming.value = false }
+  }
+  if (presetKey.value !== key) return
+  const next = [...presets.value.filter(preset => preset.name !== name), { name, settings: presetSettings(form.settings) }]
+  try {
+    writeCloudPresets(globalThis.localStorage, key, next)
+    presets.value = next
+    selectedPreset.value = name
+    message(`已保存预设「${name}」`)
+  } catch { message('当前浏览器无法保存配置预设', true) }
+}
 async function discardDraft(title) {
   if (!dirty.value) return true
   confirming.value = true
@@ -165,6 +215,7 @@ async function save() {
   finally { saving.value = false }
 }
 watch(() => form.access_key_id, value => { clearResources(...Object.keys(resources)); if (value) message('') })
+watch(presetKey, loadPresets)
 onMounted(reload)
 defineExpose({ reload, busy })
 </script>
@@ -191,6 +242,11 @@ defineExpose({ reload, busy })
 .cloud-card-heading h3 { margin: 0; font-size: 15px; font-weight: var(--font-semibold); }
 .cloud-card-heading p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
 .cloud-fields { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+.cloud-preset-panel { display:grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap:10px 16px; margin-bottom:20px; padding:14px; border:1px solid var(--line-soft); border-radius:12px; background:#f7f9fd; }
+.cloud-preset-panel p { grid-column:1 / -1; margin:0; color:var(--muted); font-size:12px; }
+.cloud-preset-save { display:flex; align-items:flex-end; gap:8px; min-width:0; }
+.cloud-preset-save .cloud-field { flex:1; }
+.cloud-preset-save .btn { flex:none; min-height:40px; }
 .cloud-field { display: grid; min-width: 0; gap: 7px; }
 .cloud-field > span { color: var(--ink); font-size: 12px; font-weight: var(--font-medium); }
 .cloud-field small { margin-left: 4px; color: var(--subtle); font-weight: 400; }
@@ -223,6 +279,7 @@ defineExpose({ reload, busy })
   .cloud-account-selector :deep(.ui-select) { width: 100%; min-height: 44px; }
   .cloud-account-card, .cloud-create-card { padding: 17px; }
   .cloud-fields { grid-template-columns: minmax(0, 1fr); gap: 13px; }
+  .cloud-preset-panel { grid-template-columns:minmax(0, 1fr); }
   .cloud-account-footer, .cloud-save-footer { align-items: stretch; flex-direction: column; gap: 10px; }
   .cloud-save-footer > div { display: grid; grid-template-columns: 1fr 1fr; }
   .cloud-server-settings .btn, .cloud-field input, .cloud-field :deep(.ui-select) { min-height: 44px; }

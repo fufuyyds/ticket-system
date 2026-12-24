@@ -16,3 +16,19 @@ AccessKey 需要查询 ECS/VPC 资源、创建实例和管理实例生命周期�
 配置使用 AES-GCM 加密，默认文件为 `config/cloud_servers.json`，加密密钥为 `config/cloud_servers.json.key`；文件权限为 `0600`，两者均不进入 Git。备份与迁移时必须同时保留这两个文件，配置中还包含旧实例对应的配置版本。不要单独删除旧版本或替换加密密钥。
 
 可通过 `CLOUD_SERVER_SETTINGS_PATH` 更换存储路径，API、B站 provisioner 和 CPP provisioner 必须使用同一路径并具备读写权限。首次保存前使用部署环境的 ECS 参数；Redis、Worker 启动包与超时等运行参数仍由部署环境管理。
+
+## 抢票实例的系统更新
+
+新建抢票云实例会在下载运行包和启动 Worker 前暂停 Ubuntu 自动更新，覆盖 B站的 BHYG、Biliticket 和 CPP，以及公共镜像、预装镜像两种启动方式。设置仅应用于这些临时云实例，网站/API 主服务器保持原有更新策略。
+
+初始化脚本写入 `/etc/apt/apt.conf.d/99-ticket-worker-no-auto-updates`，关闭 APT 定期更新、自动安装更新和更新后的自动重启；同时屏蔽 `apt-daily.timer`、`apt-daily-upgrade.timer` 及其两个服务，立即停止的只有定时器。若实例开机时已开始自动更新，脚本等待现有更新事务正常结束，不强杀 apt/dpkg；等待达到 `CLOUD_WORKER_BOOT_TIMEOUT` 后停止初始化并报告原因，避免边更新边启动 Worker。
+
+该策略在实例保留期间持续有效，任务结束后按原流程释放实例。系统安全补丁应在维护基础镜像时安装并验证，再供新实例使用；长期保留的实例应在无任务时安排维护。手动包安装仍可使用。Ubuntu 官方对自动更新开关、启动时补跑更新和自动重启的说明见 [Automatic updates](https://ubuntu.com/server/docs/how-to/software/automatic-updates/)。
+
+需要恢复某台空闲实例的默认自动更新时，可删除上述专用配置文件，解除这四个单元的屏蔽，再启用定时器：
+
+```bash
+sudo rm /etc/apt/apt.conf.d/99-ticket-worker-no-auto-updates
+sudo systemctl unmask apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service
+sudo systemctl enable --now apt-daily.timer apt-daily-upgrade.timer
+```

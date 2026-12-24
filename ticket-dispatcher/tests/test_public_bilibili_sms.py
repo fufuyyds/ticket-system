@@ -523,3 +523,26 @@ def test_public_account_status_reads_latest_local_phone_state(monkeypatch):
             "phone_status": "available",
         },
     }
+
+
+@pytest.mark.parametrize("status, content_type, body, expected_kind, expected_marker", [
+    (403, "text/html; charset=utf-8", b"<html>Access denied private-test-value</html>", "html", "access_denied"),
+    (503, "text/plain", b"Service unavailable private-test-value", "other", "gateway_error"),
+    (502, "", b"", "empty", "unknown"),
+])
+def test_sms_non_json_logs_only_diagnostic_metadata(monkeypatch, caplog, status, content_type, body, expected_kind, expected_marker):
+    _Client.post_response = httpx.Response(status, headers={"content-type": content_type}, content=body)
+    monkeypatch.setattr(httpx, "Client", _Client)
+    monkeypatch.setattr(api_mod, "_public_sms_phone_limiter", PublicRateLimiter(window_seconds=600, default_limit=5))
+    with pytest.raises(HTTPException) as error:
+        api_mod.public_sms_send({
+            "phone": "13800000000", "captcha_token": "private-captcha-test",
+            "challenge": "challenge", "validate": "validate", "seccode": "seccode",
+        })
+    assert error.value.status_code == 502
+    assert f"status={status}" in caplog.text
+    assert f"body_kind={expected_kind}" in caplog.text
+    assert f"marker={expected_marker}" in caplog.text
+    assert "private-test-value" not in caplog.text
+    assert "private-captcha-test" not in caplog.text
+    assert "13800000000" not in caplog.text

@@ -125,7 +125,7 @@ test('账号管理仅通过安全接口按需复制 Cookie，不提供手动录�
 test('全部刷新只检查登录态，账号页不自动批量刷新购买人', () => {
   const refreshAllFn = component.match(/async function refreshAllAccounts\(\) \{([\s\S]*?)\n\}/)?.[1] || ''
 
-  assert.match(refreshAllFn, /api\.accountRefreshAll\(ids\)/)
+  assert.match(refreshAllFn, /api\.accountRefreshAll\(pendingIds\)/)
   assert.doesNotMatch(refreshAllFn, /bilibiliBuyerList|购买人/)
   assert.doesNotMatch(component, /BUYER_AUTO_REFRESH_MS|syncBuyersAutomatically|visibilitychange/)
 })
@@ -223,7 +223,7 @@ test('操作列历史订单与删除账号功能正确接线', () => {
 
 test('全部刷新通过共用按钮的提示保留逐账号完成进度', () => {
   assert.match(component, /refreshAllProgress/)
-  assert.match(component, /账号刷新进度 \$\{refreshAllProgress\.completed\}\/\$\{refreshAllProgress\.total\}/)
+  assert.match(component, /登录状态检查进度 \$\{refreshAllProgress\.completed\}\/\$\{refreshAllProgress\.total\}/)
   assert.match(component, /accountRefreshInFlight/)
   assert.match(component, /runAccountRefresh/)
 })

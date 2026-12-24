@@ -19,7 +19,9 @@ Object.assign(data, {
 function timestampSeconds(value) {
   const numeric = Number(value)
   if (Number.isFinite(numeric) && numeric > 0) return numeric >= 1e12 ? numeric / 1000 : numeric
-  const parsed = Date.parse(String(value || '').replace(' ', 'T'))
+  const iso = String(value || '').trim().replace(' ', 'T')
+  const hasLocalTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(iso)
+  const parsed = Date.parse(hasLocalTime ? `${iso}+08:00` : iso)
   return Number.isFinite(parsed) ? parsed / 1000 : 0
 }
 
@@ -57,10 +59,16 @@ const campaigns = computed(() => {
     const successAt = timestampSeconds(task.success_at) || latestEventAt(taskEvents, ['task_success'])
     const status = String(task.status || '')
     const confirmedSuccess = status === 'success' || Boolean(successAt)
-    const resultAt = successAt || latestEventAt(taskEvents, ['task_failed', 'task_reject', 'task_release']) || timestampSeconds(task.updated_at)
+    const cloud = task.cloud || {}
+    const stoppingInstance = ['instance_stopping', 'instance_stopped', 'instance_stop_failed'].includes(status)
+    const resultAt = successAt
+      || latestEventAt(taskEvents, ['task_failed', 'task_reject', 'task_stop', 'task_release', 'task_release_deleted'])
+      || timestampSeconds(cloud.released_at)
+      || timestampSeconds(task.updated_at)
     const account = accounts.get(String(task.account_id)) || {}
     return {
       job_id: String(task.task_id),
+      demand_key: String(task.demand_key || ''),
       attempt_task_id: String(task.task_id),
       project_id: task.event_id || '',
       project_name: task.event_name || '未命名 CPP 活动',
@@ -71,6 +79,9 @@ const campaigns = computed(() => {
       result_recorded: Boolean(confirmedSuccess || ['failed', 'rejected', 'terminated', 'stopped'].includes(status)),
       result_success: confirmedSuccess,
       result_ts: resultAt,
+      execution_stopped_at: stoppingInstance
+        ? timestampSeconds(cloud.stop_requested_at) || latestEventAt(taskEvents, ['task_stop_instance'])
+        : 0,
       order_created_at: successAt,
       order_id: String(task.order_id || ''),
       cpp_success_confirmed: confirmedSuccess,

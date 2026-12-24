@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -14,9 +15,11 @@ from collections.abc import Iterable
 from functools import wraps
 from typing import Optional
 
+from .log_pages import read_log_page
 from .models import AttemptResult, Job
 from .paths import SCHEDULER_DB_PATH
 from .timeutil import parse_cst_str
+from .booking_demand import booking_demand_key
 
 log = logging.getLogger("store")
 
@@ -25,19 +28,19 @@ DB_PATH = SCHEDULER_DB_PATH
 
 def _project_title_from_attempt(row: dict) -> str:
     """从旧任务标签中去掉场次、票档后恢复活动名。"""
-    title = str(
-        row.get("project_name")
-        or row.get("attempt_task_id")
-        or row.get("task_id")
-        or ""
-    ).strip()
-    if row.get("project_name"):
-        return title
-    for suffix in (row.get("sku_desc"), row.get("screen_name")):
-        suffix = str(suffix or "").strip()
-        if suffix and title.endswith(suffix):
-            title = title[:-len(suffix)].rstrip(" -·")
-    return title
+    for field in ("project_name", "label", "attempt_task_id", "task_id"):
+        title = str(row.get(field) or "").strip()
+        if not title or re.fullmatch(r"(?:utask|cpp-task)-\d{10,}-[a-zA-Z0-9]+", title):
+            continue
+        if field == "project_name":
+            return title
+        for suffix in (row.get("sku_desc"), row.get("screen_name")):
+            suffix = str(suffix or "").strip()
+            if suffix and title.endswith(suffix):
+                title = title[:-len(suffix)].rstrip(" -·")
+        if title:
+            return title
+    return ""
 
 
 def _enrich_project_names(rows: list[dict]) -> list[dict]:
@@ -195,6 +198,8 @@ class Store:
             );
             CREATE INDEX IF NOT EXISTS idx_results_ts ON results(ts);
             CREATE INDEX IF NOT EXISTS idx_worker_logs_worker_ts ON worker_logs(worker_id, ts);
+            CREATE INDEX IF NOT EXISTS idx_worker_logs_worker_id ON worker_logs(worker_id, id);
+            CREATE INDEX IF NOT EXISTS idx_worker_logs_job_id ON worker_logs(job_id);
             CREATE INDEX IF NOT EXISTS idx_operation_events_ts ON operation_events(ts);
             CREATE INDEX IF NOT EXISTS idx_audit_applications_created_at ON audit_applications(created_at);
             CREATE INDEX IF NOT EXISTS idx_audit_applications_owner ON audit_applications(owner_admin_id);
@@ -229,6 +234,7 @@ class Store:
             ("pay_money", "INTEGER"), ("account_id", "TEXT"), ("account_label", "TEXT"),
             ("owner_admin_id", "INTEGER"), ("buyer_names", "TEXT"), ("deadline", "REAL"),
             ("output_completed_at", "REAL"),
+            ("demand_key", "TEXT NOT NULL DEFAULT ''"),
         ):
             try:
                 self.conn.execute(f"ALTER TABLE attempts ADD COLUMN {col} {decl}")
@@ -251,6 +257,10 @@ class Store:
             pass
         try:
             self.conn.execute("ALTER TABLE audit_applications ADD COLUMN xianyu_order_id TEXT")
+        except sqlite3.OperationalError:
+            pass
+        try:
+            self.conn.execute("ALTER TABLE audit_applications ADD COLUMN demand_key TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError:
             pass
         try:
@@ -308,12 +318,17 @@ class Store:
             account_id = acc.get("account_id", "")
             account_label = acc.get("username") or account_id
             buyer_names = json.dumps([b.get("name", "") for b in job.buyers], ensure_ascii=False)
+            demand_key = booking_demand_key({
+                "owner_admin_id": acc.get("owner_admin_id"), "project_id": job.project_id,
+                "screen_id": job.screen_id, "sku_id": job.sku_id, "deadline": job.deadline,
+                "count": job.count,
+            }, job.buyers)
             self.conn.execute(
                 "INSERT INTO attempts "
                 "(job_id,task_id,worker_id,program,buyer_ids,created_at,"
                 " project_id,project_name,screen_id,sku_id,ticket_count,screen_name,sku_desc,"
-                " pay_money,account_id,account_label,owner_admin_id,buyer_names,deadline) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                " pay_money,account_id,account_label,owner_admin_id,buyer_names,deadline,demand_key) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(job_id) DO UPDATE SET "
                 "task_id=excluded.task_id,worker_id=excluded.worker_id,"
                 "program=excluded.program,buyer_ids=excluded.buyer_ids,"
@@ -325,14 +340,15 @@ class Store:
                 "pay_money=excluded.pay_money,account_id=excluded.account_id,"
                 "account_label=excluded.account_label,owner_admin_id=excluded.owner_admin_id,"
                 "buyer_names=excluded.buyer_names,"
-                "deadline=excluded.deadline",
+                "deadline=excluded.deadline,demand_key=CASE WHEN excluded.demand_key<>'' "
+                "THEN excluded.demand_key ELSE attempts.demand_key END",
                 (job.job_id, job.task_id, job.worker_id, job.program,
                  json.dumps(job.buyer_ids), job.created_at,
                  job.project_id, job.project_name, job.screen_id, job.sku_id,
                  job.count,
                  job.screen_name, job.sku_desc,
                  job.pay_money, account_id, account_label,
-                 int(acc.get("owner_admin_id") or 0), buyer_names, job.deadline))
+                 int(acc.get("owner_admin_id") or 0), buyer_names, job.deadline, demand_key))
             # 远程 Worker 可能比 API 落 attempt 更早发回执行输出；最早输出即为
             # 黑盒已经启动的可靠证据，也可纠正晚到的 job_started。
             self.conn.execute(
@@ -410,13 +426,14 @@ class Store:
                     str(application.get("job_id") or ""),
                     str(application.get("worker_id") or ""),
                     str(application.get("xianyu_order_id") or assign_body.get("xianyu_order_id") or ""),
+                    booking_demand_key(application),
                 ))
             self.conn.executemany(
                 "INSERT INTO audit_applications "
                 "(task_id,source,label,created_at,updated_at,project_id,project_name,deadline,"
                 " screen_id,sku_id,ticket_count,screen_name,sku_desc,pay_money,account_id,"
-                " account_label,owner_admin_id,buyer_names,status,job_id,worker_id,xianyu_order_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                " account_label,owner_admin_id,buyer_names,status,job_id,worker_id,xianyu_order_id,demand_key) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(task_id) DO UPDATE SET "
                 "source=excluded.source,label=excluded.label,updated_at=excluded.updated_at,"
                 "project_id=excluded.project_id,project_name=excluded.project_name,"
@@ -426,6 +443,14 @@ class Store:
                 "account_id=excluded.account_id,account_label=excluded.account_label,"
                 "owner_admin_id=excluded.owner_admin_id,buyer_names=excluded.buyer_names,"
                 "status=excluded.status,"
+                "demand_key=CASE WHEN excluded.demand_key<>'' THEN excluded.demand_key "
+                "WHEN audit_applications.owner_admin_id=excluded.owner_admin_id "
+                "AND audit_applications.project_id=excluded.project_id "
+                "AND audit_applications.screen_id=excluded.screen_id "
+                "AND audit_applications.sku_id=excluded.sku_id "
+                "AND audit_applications.ticket_count=excluded.ticket_count "
+                "AND audit_applications.deadline=excluded.deadline "
+                "THEN audit_applications.demand_key ELSE '' END,"
                 "job_id=CASE WHEN excluded.job_id<>'' THEN excluded.job_id ELSE audit_applications.job_id END,"
                 "worker_id=CASE WHEN excluded.worker_id<>'' THEN excluded.worker_id ELSE audit_applications.worker_id END,"
                 "xianyu_order_id=CASE WHEN excluded.xianyu_order_id<>'' THEN excluded.xianyu_order_id ELSE audit_applications.xianyu_order_id END",
@@ -722,26 +747,47 @@ class Store:
                            lines: Iterable[object] = (),
                            ts: float | None = None,
                            source_event_uid: str | None = None) -> bool:
-        normalized_lines = [str(line) for line in lines if line != ""]
-        if not worker_id or not normalized_lines:
+        return self.record_worker_log_events([{
+            "worker_id": worker_id, "job_id": job_id, "task_id": task_id,
+            "lines": lines, "ts": ts, "event_uid": source_event_uid,
+        }])
+
+    @_serialized
+    def record_worker_log_events(self, events: Iterable[dict]) -> bool:
+        inserts = []
+        start_times: dict[str, float] = {}
+        for event in events:
+            worker_id = event.get("worker_id") or ""
+            lines = event.get("lines") or []
+            times = event.get("line_ts") or []
+            if not worker_id or not lines:
+                continue
+            job_id = event.get("job_id") or ""
+            task_id = event.get("task_id") or ""
+            logged_at = float(event.get("ts") or time.time())
+            source_event_uid = event.get("event_uid")
+            inserts.extend(
+                (worker_id, job_id, task_id, str(line),
+                 times[index] if index < len(times) else logged_at, source_event_uid, index)
+                for index, line in enumerate(lines) if line != ""
+            )
+            if job_id:
+                start_times[job_id] = min(start_times.get(job_id, logged_at), logged_at)
+        if not inserts:
             return True
         try:
-            logged_at = float(ts or time.time())
             self.conn.executemany(
                 "INSERT OR IGNORE INTO worker_logs "
                 "(worker_id,job_id,task_id,line,ts,source_event_uid,source_line_index) "
                 "VALUES (?,?,?,?,?,?,?)",
-                [
-                    (worker_id, job_id, task_id, line, logged_at, source_event_uid, index)
-                    for index, line in enumerate(normalized_lines)
-                ],
+                inserts,
             )
-            if job_id:
-                self.conn.execute(
+            if start_times:
+                self.conn.executemany(
                     "UPDATE attempts SET started_at=CASE "
                     "WHEN started_at IS NULL OR started_at>? THEN ? ELSE started_at END "
                     "WHERE job_id=?",
-                    (logged_at, logged_at, job_id),
+                    [(logged_at, logged_at, job_id) for job_id, logged_at in sorted(start_times.items())],
                 )
             self.conn.commit()
             return True
@@ -821,7 +867,7 @@ class Store:
             "       a.owner_admin_id,a.buyer_ids,a.buyer_names,a.deadline,"
             "       r.job_id,r.success,r.order_id,r.reason,r.detail,r.buyers_secured,"
             "       r.order_created_at,r.ts,"
-            "       osh.status,osh.refund_status,osh.status_text,osh.state,osh.ctime,osh.refreshed_at "
+            "       osh.status,osh.refund_status,osh.status_text,osh.state,osh.ctime,osh.refreshed_at,a.demand_key "
             "FROM attempts a LEFT JOIN results r ON r.job_id=a.job_id "
             "LEFT JOIN order_status_history osh "
             "ON osh.account_id=a.account_id AND osh.order_id=r.order_id "
@@ -840,6 +886,7 @@ class Store:
             "buyers_secured", "order_created_at", "result_ts",
             "platform_status", "platform_refund_status", "platform_status_text", "platform_status_state",
             "platform_status_ctime", "platform_status_refreshed_at",
+            "demand_key",
         )
         output = []
         for row in cur.fetchall():
@@ -863,6 +910,141 @@ class Store:
             )
             output.append(item)
         return _enrich_project_names(output)
+
+    @_serialized
+    def get_revenue_success_rows(self, owner_ids=None) -> list[dict]:
+        """读取收益所需的成功结果，保留同一申请重新派发前的成功记录。"""
+        if owner_ids is not None and not owner_ids:
+            return []
+        cutoff = self.audit_cutoff()
+        params = [cutoff, cutoff, cutoff]
+        owner_clause = ""
+        if owner_ids is not None:
+            owner_clause = " AND a.owner_admin_id IN (" + ",".join("?" for _ in owner_ids) + ")"
+            params.extend(owner_ids)
+        cursor = self.conn.execute(
+            """
+            WITH applications_by_job AS (
+                SELECT task_id, job_id, owner_admin_id,
+                       ROW_NUMBER() OVER (PARTITION BY job_id,owner_admin_id
+                                          ORDER BY created_at DESC,task_id DESC) AS rank
+                FROM audit_applications WHERE job_id<>'' AND created_at>?
+            ), applications_by_worker AS (
+                SELECT task_id, worker_id, owner_admin_id, project_id, account_id,
+                       ROW_NUMBER() OVER (PARTITION BY worker_id,owner_admin_id,project_id,account_id
+                                          ORDER BY created_at DESC,task_id DESC) AS rank
+                FROM audit_applications WHERE worker_id<>'' AND created_at>?
+            )
+            SELECT a.job_id, COALESCE(NULLIF(p.project_id,0),a.project_id),
+                   COALESCE(NULLIF(p.project_name,''),a.project_name),
+                   a.owner_admin_id, COALESCE(NULLIF(p.deadline,0),a.deadline),
+                   a.created_at, COALESCE(NULLIF(a.started_at,0),NULLIF(r.ts,0),a.created_at),
+                   COALESCE(NULLIF(p.screen_name,''),a.screen_name),
+                   COALESCE(NULLIF(p.sku_desc,''),a.sku_desc),
+                   COALESCE(NULLIF(p.ticket_count,0),a.ticket_count), r.order_id,
+                   r.buyers_secured, r.order_created_at, r.ts, p.xianyu_order_id, p.task_id
+            FROM results r JOIN attempts a ON a.job_id=r.job_id
+            LEFT JOIN applications_by_job j
+                ON j.job_id=a.job_id AND j.owner_admin_id=a.owner_admin_id AND j.rank=1
+            LEFT JOIN applications_by_worker w
+                ON j.task_id IS NULL AND w.worker_id=a.worker_id AND w.owner_admin_id=a.owner_admin_id
+                   AND w.project_id=a.project_id AND w.account_id=a.account_id AND w.rank=1
+            LEFT JOIN audit_applications p ON p.task_id=COALESCE(j.task_id,w.task_id)
+            WHERE r.success=1 AND TRIM(COALESCE(r.order_id,''))<>''
+              AND (a.created_at>? OR COALESCE(a.started_at,0)>? OR COALESCE(r.ts,0)>?)
+            """ + owner_clause + " ORDER BY a.job_id",
+            (cutoff, cutoff, *params),
+        )
+        fields = (
+            "job_id", "project_id", "project_name", "owner_admin_id", "deadline",
+            "created_at", "started_at", "screen_name", "sku_desc", "ticket_count",
+            "order_id", "buyers_secured", "order_created_at", "result_ts",
+            "xianyu_order_id", "application_task_id",
+        )
+        output = []
+        for values in cursor.fetchall():
+            row = dict(zip(fields, values))
+            try:
+                row["buyers_secured"] = json.loads(row["buyers_secured"] or "[]")
+            except (TypeError, ValueError):
+                row["buyers_secured"] = []
+            row.update(result_recorded=True, result_success=True)
+            output.append(row)
+        # 无成功结果的活动及开抢批次也需要出现在收益分类中。
+        catalog = self.conn.execute(
+            "SELECT a.project_id, a.project_name, a.owner_admin_id, a.deadline, MAX(a.created_at) "
+            "FROM audit_applications a WHERE a.created_at>?" + owner_clause
+            + " GROUP BY a.project_id,a.project_name,a.owner_admin_id,a.deadline",
+            (cutoff, *params[3:]),
+        )
+        for project_id, title, owner_id, deadline, created_at in catalog.fetchall():
+            key = json.dumps([project_id, title, owner_id, deadline], ensure_ascii=False)
+            output.append({
+                "job_id": f"revenue-catalog:{key}", "project_id": project_id,
+                "project_name": title, "owner_admin_id": owner_id,
+                "deadline": deadline, "created_at": created_at, "ticket_count": 1,
+            })
+        return _enrich_project_names(output)
+
+    @_serialized
+    def get_archived_success_cards(self, owner_ids, runtime_ids, limit: int = 2000) -> list[dict]:
+        """仅读取已经离开运行表的成功申请，供管理端卡片展示。"""
+        params = [self.audit_cutoff()]
+        where = ["a.created_at>?", "a.status='success'"]
+        if owner_ids is not None:
+            if not owner_ids:
+                return []
+            owners = sorted(owner_ids)
+            where.append("a.owner_admin_id IN (" + ",".join("?" for _ in owners) + ")")
+            params.extend(owners)
+        if runtime_ids:
+            ids = sorted(runtime_ids)
+            where.append("a.task_id NOT IN (" + ",".join("?" for _ in ids) + ")")
+            params.extend(ids)
+        fields = ("task_id", "project_id", "project_name", "label", "deadline", "screen_id",
+                  "screen_name", "sku_desc", "ticket_count", "account_id", "username", "owner_admin_id",
+                  "buyer_names", "xianyu_order_id", "created_at", "program")
+        rows = self.conn.execute(
+            "SELECT a.task_id,a.project_id,COALESCE(NULLIF(TRIM(a.project_name),''),NULLIF(TRIM(t.project_name),''),''),"
+            "a.label,a.deadline,a.screen_id,a.screen_name,"
+            "a.sku_desc,a.ticket_count,a.account_id,a.account_label,a.owner_admin_id,a.buyer_names,"
+            "a.xianyu_order_id,a.created_at,COALESCE(t.program,'') "
+            "FROM audit_applications a LEFT JOIN attempts t ON t.job_id=a.job_id "
+            "AND t.owner_admin_id=a.owner_admin_id WHERE " + " AND ".join(where) +
+            " ORDER BY a.created_at DESC,a.task_id DESC LIMIT ?", (*params, max(1, min(limit, 2000))),
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(zip(fields, row))
+            try:
+                names = json.loads(item.pop("buyer_names") or "[]")
+            except (TypeError, ValueError):
+                names = []
+            item["buyer_snapshot"] = [{"name": name} for name in names if isinstance(name, str) and name] if isinstance(names, list) else []
+            item["status"] = "success"
+            item["archive_only"] = True
+            result.append(item)
+        # 早期成功申请经常只有简称。同一项目其他归档记录若已有正式名称，优先用于恢复。
+        known = {int(item["project_id"]) for item in result if item.get("project_id") and item.get("project_name")}
+        missing = sorted({int(item["project_id"]) for item in result if item.get("project_id")} - known)
+        title_rows = []
+        if missing:
+            title_params = [self.audit_cutoff(), *missing]
+            clauses = ["created_at>?", "project_id IN (" + ",".join("?" for _ in missing) + ")",
+                       "NULLIF(TRIM(project_name),'') IS NOT NULL"]
+            if owner_ids is not None:
+                clauses.append("owner_admin_id IN (" + ",".join("?" for _ in owners) + ")")
+                title_params.extend(owners)
+            titles = self.conn.execute(
+                "SELECT DISTINCT project_id, project_name FROM audit_applications WHERE " + " AND ".join(clauses),
+                tuple(title_params),
+            ).fetchall()
+            title_rows = [{"project_id": project_id, "project_name": title} for project_id, title in titles]
+        enriched = _enrich_project_names([*result, *title_rows])[:len(result)]
+        for item in enriched:
+            if not item.get("project_name"):
+                item["project_name"] = f"项目 {item['project_id']}" if item.get("project_id") else "未归属活动"
+        return enriched
 
     @_serialized
     def get_audit_applications(
@@ -891,7 +1073,7 @@ class Store:
         cur = self.conn.execute(
             "SELECT task_id,source,label,created_at,updated_at,project_id,project_name,deadline,"
             "screen_id,sku_id,ticket_count,screen_name,sku_desc,pay_money,account_id,"
-            "account_label,owner_admin_id,buyer_names,status,job_id,worker_id,xianyu_order_id "
+            "account_label,owner_admin_id,buyer_names,status,job_id,worker_id,xianyu_order_id,demand_key "
             "FROM audit_applications WHERE created_at>?" + owner_clause +
             " ORDER BY created_at DESC" + limit_clause,
             tuple(params),
@@ -903,6 +1085,7 @@ class Store:
             "pay_money", "account_id", "account_label", "owner_admin_id",
             "buyer_names", "application_status", "job_id", "application_worker_id",
             "xianyu_order_id",
+            "demand_key",
         )
         output = []
         for row in cur.fetchall():
@@ -916,6 +1099,45 @@ class Store:
             item["deadline_corrected"] = False
             output.append(item)
         return _enrich_project_names(output)
+
+    @_serialized
+    def get_refund_applications(self, order_ids: list[str]) -> list[dict]:
+        fields = ("xianyu_order_id", "task_id", "owner_admin_id", "status", "project_name", "sale_at",
+                  "job_id", "started_at", "result_success", "order_id", "result_at", "buyers_secured")
+        output = []
+        for start in range(0, len(order_ids), 300):
+            batch = order_ids[start:start + 300]
+            placeholders = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                "SELECT app.xianyu_order_id,app.task_id,app.owner_admin_id,app.status,app.project_name,app.deadline,"
+                "COALESCE(a.job_id,app.job_id),a.started_at,r.success,r.order_id,r.ts,r.buyers_secured "
+                "FROM audit_applications app LEFT JOIN attempts a "
+                "ON a.owner_admin_id=app.owner_admin_id AND (a.job_id=app.job_id OR a.task_id=app.task_id) "
+                "LEFT JOIN results r ON r.job_id=COALESCE(a.job_id,app.job_id) "
+                f"WHERE TRIM(app.xianyu_order_id) IN ({placeholders})", batch,
+            ).fetchall()
+            for row in rows:
+                record = dict(zip(fields, row))
+                record["buyers_secured"] = bool(record["buyers_secured"] not in (None, "", "[]", "null"))
+                output.append(record)
+        return output
+
+    @_serialized
+    def order_output_states(self, job_ids: Iterable[str]) -> dict:
+        """仅读取等待收尾的任务所需的完成标记和宽限期依据。"""
+        ids = list(dict.fromkeys(job_ids))
+        states = {}
+        for start in range(0, len(ids), 400):
+            batch = ids[start:start + 400]
+            marks = ",".join("?" for _ in batch)
+            rows = self.conn.execute(
+                "SELECT a.job_id, a.output_completed_at, r.success, r.ts "
+                "FROM attempts a LEFT JOIN results r ON r.job_id=a.job_id "
+                f"WHERE a.job_id IN ({marks})", tuple(batch),
+            ).fetchall()
+            for job_id, completed_at, success, ts in rows:
+                states[job_id] = (bool(completed_at), bool(success), float(ts or 0))
+        return states
 
     @_serialized
     def get_result(self, job_id: str) -> Optional[dict]:
@@ -1209,6 +1431,10 @@ class Store:
         }
 
     @_serialized
+    def worker_log_page(self, worker_id: str, **options) -> dict:
+        return read_log_page(self.conn, worker_id=worker_id, **options)
+
+    @_serialized
     def get_worker_logs(self, worker_id: str, limit: int = 300) -> list[dict]:
         cur = self.conn.execute(
             "SELECT worker_id,job_id,task_id,line,ts FROM worker_logs "
@@ -1241,3 +1467,61 @@ class Store:
     @_serialized
     def close(self):
         self.conn.close()
+
+    @_serialized
+    def activity_deletion_scope(self, project_id: int, tasks: list[dict]) -> dict:
+        from .activity_deletion import build_scope, counts_for
+        scope = build_scope(self, project_id, tasks)
+        scope["counts"] = counts_for(self, scope)
+        return scope
+
+    @_serialized
+    def marketplace_order_ids(self) -> set[str]:
+        """供 CPP 清理共享闲鱼缓存时保护 B站订单。"""
+        return {str(row[0]).strip() for row in self.conn.execute("SELECT DISTINCT xianyu_order_id FROM audit_applications WHERE xianyu_order_id<>''").fetchall()}
+
+    @_serialized
+    def correct_application_order_ids(self, task_ids: list[str], old_id: str, new_id: str, owner_id: int) -> int:
+        """更正指定申请的闲鱼关联号，不修改票务订单、执行状态或时间。"""
+        placeholders = ",".join("?" for _ in task_ids)
+        if not placeholders:
+            return 0
+        try:
+            conflicts = self.conn.execute(
+                "SELECT 1 FROM audit_applications WHERE xianyu_order_id=? AND owner_admin_id<>? LIMIT 1",
+                (new_id, owner_id),
+            ).fetchone()
+            if conflicts:
+                raise ValueError("新订单号已关联其他代理，无法修改")
+            rows = self.conn.execute(
+                f"SELECT task_id,xianyu_order_id,owner_admin_id FROM audit_applications WHERE task_id IN ({placeholders})",
+                tuple(task_ids),
+            ).fetchall()
+            if len(rows) != len(task_ids) or any(str(row[1] or "").strip() != old_id or int(row[2] or 0) != owner_id for row in rows):
+                raise ValueError("订单记录已变化，请刷新后再修改")
+            runtime_update = getattr(self, "_correct_runtime_order_ids", None)
+            if runtime_update:
+                runtime_update(task_ids, old_id, new_id)
+            self.conn.execute(
+                f"UPDATE audit_applications SET xianyu_order_id=? WHERE task_id IN ({placeholders})",
+                (new_id, *task_ids),
+            )
+            self.conn.commit()
+            return len(rows)
+        except BaseException:
+            self.conn.rollback()
+            raise
+
+    @_serialized
+    def delete_activity_records(self, scope: dict) -> dict:
+        from .activity_deletion import purge_records
+        try:
+            runtime_cleanup = getattr(self, "_delete_activity_runtime", None)
+            if runtime_cleanup:
+                runtime_cleanup(scope)
+            counts = purge_records(self, scope)
+            self.conn.commit()
+            return counts
+        except BaseException:
+            self.conn.rollback()
+            raise

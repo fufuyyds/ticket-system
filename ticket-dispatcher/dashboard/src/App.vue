@@ -114,7 +114,7 @@ function activePage(defaultComponent) {
   if (business.value === 'cpp' && isConsoleRoute.value) return CppWorkerConsole
   if (business.value === 'cpp' && route.name === 'audit') return CppAuditPanel
   if (business.value === 'cpp' && route.name === 'revenue') return CppRevenueCenter
-  if (business.value === 'cpp' && !isStandaloneRoute.value && route.name !== 'management') return CppAdminPage
+  if (business.value === 'cpp' && route.name === 'accounts') return CppAdminPage
   return defaultComponent
 }
 

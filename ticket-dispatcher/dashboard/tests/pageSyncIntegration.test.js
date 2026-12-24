@@ -71,14 +71,43 @@ test('CPP 快照轮询错误可以反馈到所有 CPP 页面，B站页面不受�
   assert.equal(status(store, ['audit']).kind, 'synced')
 })
 
-test('收益和管理合并快照覆盖的页面也记录成功，附加请求失败保留已有主体数据', async () => {
+test('收益同步独立于复盘，管理快照覆盖的页面也记录成功', async () => {
   const store = useSchedulerStore(createPinia())
   api.navigationBootstrap = async parts => bootstrap(parts)
   await store._loadNavigationPartsNow(['revenue', 'management'])
-  for (const part of ['revenue', 'audit', 'management', 'adminUsers', 'ticketCatalog']) assert.equal(status(store, [part]).kind, 'synced')
+  for (const part of ['revenue', 'management', 'adminUsers', 'ticketCatalog']) assert.equal(status(store, [part]).kind, 'synced')
+  assert.equal(status(store, ['audit']).kind, 'waiting')
   await assert.rejects(store.trackPageSync(['cppCatalog'], async () => { throw new Error('活动目录请求失败') }), /目录请求失败/)
   assert.equal(status(store, ['management'], ['cppCatalog']).note, '显示上次数据')
   assert.equal(status(store, ['management']).kind, 'synced')
+})
+
+test('收益游标合并新增与删除，同时保留其他历史记录和金额', async () => {
+  const store = useSchedulerStore(createPinia())
+  const existing = { job_id: 'existing' }, removed = { job_id: 'removed' }, added = { job_id: 'added' }
+  const knownPrice = { order_id: 'old-order', amount_cents: 100 }
+  const removedPrice = { order_id: 'removed-order', amount_cents: 200 }
+  const addedPrice = { order_id: 'new-order', amount_cents: 300 }
+  api.navigationBootstrap = async (_parts, cursor) => {
+    assert.equal(cursor, '')
+    return { parts: { revenue: {
+      cursor: 'initial', full: true, rows: [existing, removed],
+      orders: [knownPrice, removedPrice], removed_rows: [], removed_orders: [],
+    } } }
+  }
+  await store._loadNavigationPartsNow(['revenue'])
+  api.navigationBootstrap = async (_parts, cursor) => {
+    assert.equal(cursor, 'initial')
+    return { parts: { revenue: {
+      cursor: 'next', full: false, rows: [added],
+      orders: [addedPrice], removed_rows: ['removed'], removed_orders: ['removed-order'],
+    } } }
+  }
+  await store._loadNavigationPartsNow(['revenue'])
+  assert.deepEqual(store.revenueRows, [existing, added])
+  assert.deepEqual(store.revenuePrices, [knownPrice, addedPrice])
+  assert.equal(store.revenueCursor, 'next')
+  assert.equal(store.auditLoaded, false)
 })
 
 test('身份重置后未完成的请求不会把新会话的同步标签变成已同步', async () => {

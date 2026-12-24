@@ -8,10 +8,10 @@ const consoleSource = readFileSync(
   new URL('../src/components/WorkerConsole.vue', import.meta.url),
   'utf8',
 )
-test('实例中心最多加载一千条抢票申请', () => {
-  assert.match(apiSource, /adminPublicTasks: \(limit = 1000\)/)
+test('实例中心最多加载两千条抢票申请', () => {
+  assert.match(apiSource, /adminPublicTasks: \(limit = 2000\)/)
   assert.match(consoleSource, /store\.refreshPublicTasks\(\{ force: Boolean\(options\.force \|\| silent\) \}\)/)
-  assert.match(schedulerSource, /api\.adminPublicTasks\(1000\)/)
+  assert.match(schedulerSource, /api\.adminPublicTasks\(2000\)/)
 })
 
 test('实例卡片使用节省停机与启动实例接口，不再调用进程暂停恢复', () => {

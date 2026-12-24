@@ -400,7 +400,7 @@ def test_buyer_list_marks_platform_login_failure_as_invalid(monkeypatch):
     assert saved[0][1]["cookie_status"] == "invalid"
 
 
-def test_account_refresh_only_waits_for_login_status(monkeypatch):
+def test_account_refresh_waits_for_login_and_reloads_buyers(monkeypatch):
     account = SimpleNamespace(
         cookie={"sess_data": "test"},
         username="测试账号",
@@ -465,7 +465,7 @@ def test_account_refresh_only_waits_for_login_status(monkeypatch):
 
     result = asyncio.run(scenario())
 
-    assert buyer_requests == 0
+    assert buyer_requests == 1
     assert result["status"] == "ok"
     assert saved
     assert saved[0][1]["level"] == 6
@@ -474,6 +474,7 @@ def test_account_refresh_only_waits_for_login_status(monkeypatch):
         "cookie_status", "cookie_error", "cookie_checked_at",
         "vip_status", "vip_type", "vip_label", "vip_due_date",
         "level", "level_info",
+        "buyers", "buyers_checked_at",
     }
 
 
@@ -582,7 +583,9 @@ def test_sequential_account_refreshes_reuse_login_client(monkeypatch):
         async def __aexit__(self, *_args):
             self.is_closed = True
 
-        async def get(self, *_args, **_kwargs):
+        async def get(self, url, **_kwargs):
+            if "buyer/list" in url:
+                return SimpleNamespace(status_code=200, json=lambda: {"data": {"list": []}})
             return Response()
 
     monkeypatch.setattr(bilibili_mod, "load_accounts", lambda: accounts)
@@ -594,8 +597,9 @@ def test_sequential_account_refreshes_reuse_login_client(monkeypatch):
         bilibili_mod._account_login_clients.clear()
 
     async def scenario():
-        await bilibili_mod.account_refresh({"account_id": "bili_1"}, None)
-        await bilibili_mod.account_refresh({"account_id": "bili_2"}, None)
+        for account_id in ("bili_1", "bili_2"):
+            result = await bilibili_mod.account_refresh({"account_id": account_id}, None)
+            assert result["status"] == "ok"
 
     asyncio.run(scenario())
 
@@ -727,7 +731,7 @@ def test_refresh_all_marks_nav_login_failure_as_invalid(monkeypatch):
     assert "失效" in saved_batches[0]["bili_42"]["cookie_error"]
 
 
-def test_concurrent_account_refresh_calls_share_single_login_request(monkeypatch):
+def test_concurrent_account_refresh_calls_share_login_and_buyer_requests(monkeypatch):
     account = SimpleNamespace(
         cookie={"sess_data": "test"},
         username="测试账号",
@@ -783,5 +787,5 @@ def test_concurrent_account_refresh_calls_share_single_login_request(monkeypatch
 
     results = asyncio.run(scenario())
 
-    assert request_count == 1
+    assert request_count == 2
     assert [result["status"] for result in results] == ["ok", "ok"]

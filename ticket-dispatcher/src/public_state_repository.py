@@ -15,7 +15,7 @@ from .state_backend import postgres_enabled
 
 
 TaskMutator = Callable[[dict], bool | None]
-MAX_PUBLIC_TASKS = 1000
+MAX_PUBLIC_TASKS = 2000
 
 
 def canonical_account_id(account_id: str, uid: int | str = 0) -> str:
@@ -40,6 +40,9 @@ class JsonPublicTaskRepository:
 
     def snapshot(self) -> list[dict]:
         return load_json_file(self.path, [])
+
+    def task_ids(self) -> set[str]:
+        return {str(task["task_id"]) for task in self.snapshot() if task.get("task_id")}
 
     def account_tasks(self, account_id: str) -> list[dict]:
         return select_json_file(
@@ -163,6 +166,36 @@ class JsonPublicTaskRepository:
 
     def mutate_task(self, task_id: str, mutator: TaskMutator) -> bool:
         return bool(self._mutate("task_id", task_id, mutator, first_only=True))
+
+    def mutate_tasks(self, task_ids: set[str], mutator: TaskMutator) -> None:
+        if not task_ids:
+            return
+
+        def update(tasks):
+            for index, task in enumerate(tasks):
+                if task.get("task_id") not in task_ids:
+                    continue
+                record = deepcopy(task)
+                if mutator(record):
+                    tasks[index] = record
+            return tasks
+
+        update_json_file(self.path, [], update)
+
+    def pending_cloud_releases(self, limit: int, exclude: set[str]) -> list[dict]:
+        def select(tasks):
+            pending = []
+            for task in tasks:
+                cloud = task.get("cloud") or {}
+                instance = str(cloud.get("instance_id") or "")
+                if (instance and instance not in exclude and cloud.get("release_requested_at")
+                        and not cloud.get("released_at") and cloud.get("release_state") != "failed"):
+                    pending.append(task)
+                    if len(pending) >= limit:
+                        break
+            return pending
+
+        return select_json_file(self.path, [], select)
 
     def mutate_job(self, job_id: str, mutator: TaskMutator) -> bool:
         return bool(self._mutate("job_id", job_id, mutator, first_only=True))

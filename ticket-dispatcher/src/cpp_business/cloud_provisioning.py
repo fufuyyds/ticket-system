@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from src.bus import worker_heartbeats
 from src.cloud import (
     AliyunEcsClient,
     AliyunConfig,
@@ -26,6 +27,7 @@ from .cloud_execution import (
     _worker_id,
     account_for_task,
 )
+from .runtime import CppRuntimeError
 
 
 log = logging.getLogger("cpp-cloud-provisioner")
@@ -93,10 +95,19 @@ class CppCloudProvisioner:
             log.warning("发布CPP云创建事件失败: %s", exc)
 
     def _context(self, task: dict, worker_id: str):
-        session_snapshot = self.runtime.account_snapshot(task["account_id"])
         account = account_for_task(self.repository, task)
         if not account:
             raise ValueError("CPP 登录账号不存在")
+        # API 与创建服务是独立进程；每次创建和派发都重新读取加密会话，
+        # 避免沿用服务启动时的缓存，漏掉之后新增、续期或清除的登录状态。
+        restored = self.runtime.restore_account(
+            account["account_id"], account["phone"],
+            account.get("login_method") or "restored",
+            self.repository.account_session(account["account_id"]),
+        )
+        if not restored:
+            raise CppRuntimeError("CPP 登录状态已失效，请重新登录后再创建抢票服务器")
+        session_snapshot = self.runtime.account_snapshot(task["account_id"])
         event = self.runtime.event_info(
             str(task.get("event_id") or ""),
             {str(task["account_id"])},
@@ -468,9 +479,12 @@ class CppCloudProvisioner:
 
     def _eligible_task_ids(self) -> list[str]:
         now = time.time()
-        workers = self.bus.list_workers() or {}
+        tasks = self.repository.tasks_with_statuses({"provision_queued", "worker_booting"})
+        workers = worker_heartbeats(self.bus, (
+            task.get("worker_id") for task in tasks if task.get("status") == "worker_booting"
+        ))
         eligible: list[str] = []
-        for task in self.repository.tasks_with_statuses({"provision_queued", "worker_booting"}):
+        for task in tasks:
             cloud = dict(task.get("cloud") or {})
             if task.get("status") == "provision_queued":
                 if float(cloud.get("provision_retry_not_before") or 0) <= now:
@@ -490,7 +504,8 @@ class CppCloudProvisioner:
             return self.provision_task(task_id)
         if task.get("status") != "worker_booting":
             return {}
-        worker = (self.bus.list_workers() or {}).get(str(task.get("worker_id") or ""))
+        worker_id = str(task.get("worker_id") or "")
+        worker = worker_heartbeats(self.bus, [worker_id]).get(worker_id)
         if worker and worker.get("status") != "offline":
             return self.dispatch_task(task_id)
         cloud = dict(task.get("cloud") or {})

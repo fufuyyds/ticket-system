@@ -271,3 +271,231 @@ def test_unacked_persistence_event_is_replayed_after_collector_restart(make_bus)
     assert replayed["event_uid"] == first["event_uid"]
     restarted_collector.ack_persistence_event()
     assert restarted_collector.pop_persistence_event(timeout=0) is None
+
+
+def test_partial_persistence_batch_confirmation_replays_unconfirmed_prefix(make_bus):
+    publisher = make_bus()
+    for phase in ("log-1", "log-2", "started"):
+        publisher.publish({"type": phase})
+    collector = make_bus()
+    batch = collector.read_persistence_batch(10)
+    assert [event["type"] for _, event in batch] == ["log-1", "log-2", "started"]
+    collector.ack_persistence_batch([batch[0][0]])
+    restarted = make_bus()
+    assert restarted.read_persistence_batch(10) == batch[1:]
+    restarted.ack_persistence_batch([message_id for message_id, _ in batch[1:]])
+    assert restarted.read_persistence_batch(10) == []
+
+
+def test_split_services_recover_success_log_without_duplicate_notification(make_bus, tmp_path, monkeypatch):
+    from src import public_task_state
+    from src.collector import Collector
+    from src.store import Store
+
+    monkeypatch.setattr(public_task_state, "PUBLIC_TASKS_PATH", str(tmp_path / "tasks.json"))
+    store = Store(str(tmp_path / "results.db"))
+    job = _job()
+    job.program = "biliticket"
+    assert store.record_attempt(job)
+    publisher = make_bus()
+    logs = Collector(make_bus(), store, role="logs")
+    results = Collector(make_bus(), store, role="results")
+    notified = []
+    monkeypatch.setattr(results, "_notify_result", notified.append)
+    publisher.publish({"type": "worker_log", "worker_id": "w1", "job_id": job.job_id,
+                       "lines": ["啊~肘击成功了~♡~"]})
+    publisher.publish({"type": "job_output_complete", "worker_id": "w1", "job_id": job.job_id})
+    results.tick()
+    assert not store.get_worker_logs("w1")
+    def offline(_result):
+        raise ConnectionError("模拟投递中断")
+    monkeypatch.setattr(logs.bus, "push_result", offline)
+    with pytest.raises(ConnectionError):
+        logs.tick()
+    logs._shutdown()
+    logs = Collector(make_bus(), store, role="logs")
+    assert logs.tick()
+    assert not store.get_result(job.job_id)
+    assert len(store.get_worker_logs("w1")) == 1
+    results._drain_results()
+    assert store.get_result(job.job_id)["success"]
+    assert not notified
+    attempt = store.get_attempt(job.job_id)
+    match = {"order_id": "12345678901", "created_at": 1700000000}
+    results._process_biliticket_order_match(job.job_id, attempt, match)
+    results._process_biliticket_order_match(job.job_id, attempt, match)
+    assert [r.order_id for r in notified] == ["12345678901"]
+    logs._shutdown()
+    results._shutdown()
+    store.close()
+
+
+def test_log_subscription_batches_preserve_order_and_timestamps(make_bus):
+    from src.clock import FakeClock
+    from src.worker_agent import WorkerAgent
+
+    clock = FakeClock(100)
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus, clock=clock)
+    job = _job()
+    agent._publish_worker_log_lines(job, ["重复"])
+    clock.advance(2)
+    agent._publish_worker_log_lines(job, ["重复"])
+    assert not bus.read_persistence_batch(2)
+    clock.advance(3)
+    agent._pump_logs()
+    [(message, batch)] = bus.read_persistence_batch(2)
+    assert batch["lines"] == ["重复", "重复"]
+    assert batch["line_ts"] == [100, 102]
+    bus.ack_persistence_batch([message])
+    agent._publish_worker_log_lines(job, ["账号异常"])
+    assert bus.read_persistence_batch(2)[0][1]["priority"]
+    assert bus.recent_events(5) == []
+    agent._publish_worker_log_lines(job, ["订阅前"])
+    bus.mark_log_interest("w1")
+    clock.advance(1)
+    agent._pump_logs()
+    assert bus.recent_events(1)[0]["lines"] == ["订阅前"]
+    agent._publish_worker_log_lines(job, ["订阅中"])
+    assert bus.recent_events(1)[0]["lines"] == ["订阅中"]
+
+
+def test_order_hint_recovery_before_archival_does_not_confirm_order(make_bus, tmp_path, monkeypatch):
+    from src import public_task_state
+    from src.collector import Collector
+    from src.store import Store
+    from src.worker_agent import WorkerAgent
+
+    monkeypatch.setattr(public_task_state, "PUBLIC_TASKS_PATH", str(tmp_path / "tasks.json"))
+    store = Store(str(tmp_path / "jobs.db"))
+    job = _job()
+    job.program = "biliticket"
+    assert store.record_attempt(job)
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus)
+    agent._publish_worker_log_lines(job, ["开始"])
+    agent._publish_worker_log_lines(job, ["请尽快支付"])
+    assert not bus.recent_events(5)
+    assert bus.read_order_hints(1)  # 取出未确认，模拟结果服务重启
+    results = Collector(make_bus(), store, role="results")
+    logs = Collector(make_bus(), store, role="logs")
+    notified = []
+    monkeypatch.setattr(results, "_notify_result", notified.append)
+    with monkeypatch.context() as ctx:
+        ctx.setattr(results, "_save_result", lambda *args, **kwargs: False)
+        results._drain_order_hints()
+    assert bus.read_order_hints(1)
+    results._drain_order_hints()
+    assert not bus.read_order_hints(1)
+    assert not store.get_worker_logs("w1")
+    assert job.job_id in results._biliticket_order_pending
+    assert not notified and not store.get_result(job.job_id)["order_created_at"]
+    assert logs.tick()
+    assert [row["line"] for row in store.get_worker_logs("w1")] == ["开始", "请尽快支付"]
+    assert bus.pop_result(timeout=0) is None
+    logs._shutdown()
+    results._shutdown()
+    store.close()
+
+
+def test_final_buffer_retries_before_completion_with_same_event_id(make_bus, monkeypatch):
+    from src.worker_agent import WorkerAgent
+
+    job = _job()
+    job.program = "biliticket"
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus)
+    agent._publish_worker_log_lines(job, ["未满五秒"])
+    result = AttemptResult(job_id=job.job_id, worker_id="w1", task_id=job.task_id, success=True)
+    ticks = iter([([(job, result)], []), ([], [])])
+    monkeypatch.setattr(agent.executor, "tick", lambda: next(ticks))
+    publish = bus.publish
+    def lost_response(event):
+        publish(event)
+        raise ConnectionError("应答中断")
+    with monkeypatch.context() as ctx:
+        ctx.setattr(bus, "publish", lost_response)
+        with pytest.raises(ConnectionError):
+            agent._poll_results()
+    assert bus.pop_result(timeout=0) is None
+    agent._poll_results()
+    events = [event for _, event in bus.read_persistence_batch(5)]
+    assert [e["type"] for e in events] == ["worker_log", "worker_log", "job_output_complete"]
+    assert events[0]["event_uid"] == events[1]["event_uid"]
+    assert bus.pop_result(timeout=0).job_id == job.job_id
+
+
+def test_worker_shutdown_archives_pending_and_cancelled_output(make_bus, monkeypatch):
+    from src.clock import FakeClock
+    from src.worker_agent import WorkerAgent
+    from tests.scripted_driver import Behavior, ScriptedDriver
+
+    clock = FakeClock(100)
+    job = _job()
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus, clock=clock)
+    driver = ScriptedDriver(default=Behavior(never_finish=True), clock=clock)
+    monkeypatch.setattr(driver, "new_output", lambda handle: ["取消尾行"] if handle.cancelled else [])
+    assert agent.executor.start(job, driver)
+    agent._publish_worker_log_lines(job, ["尚未到期"])
+    agent.request_shutdown()
+    agent._shutdown()
+    events = [event for _, event in bus.read_persistence_batch(3)]
+    assert events[0]["lines"] == ["尚未到期", "取消尾行"]
+    assert events[1]["type"] == "worker_offline"
+
+
+def test_targeted_heartbeat_lookup_skips_missing_and_unrelated(make_bus, monkeypatch):
+    from src.bus import worker_heartbeats
+
+    bus = make_bus()
+    bus.heartbeat("a", {"status": "busy"})
+    bus.heartbeat("b", {"status": "idle"})
+    monkeypatch.setattr(bus.redis, "hgetall", lambda *_: pytest.fail("不应全量读取"))
+    assert worker_heartbeats(bus, [None, ""]) == {}
+    assert worker_heartbeats(bus, ["a", "a"])["a"]["status"] == "busy"
+    assert list(worker_heartbeats(bus, ["b", "missing"])) == ["b"]
+    bus.forget_worker("a")
+    assert worker_heartbeats(bus, ["a"]) == {}
+
+
+def test_idle_worker_keeps_heartbeat_and_resets_polling_on_signal(make_bus):
+    from src.clock import FakeClock
+    from src.worker_agent import WorkerAgent
+
+    clock = FakeClock(100)
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus, clock=clock)
+    agent._running = True
+    agent._beat_now()
+    for _ in range(10):
+        delay = agent._next_poll_delay()
+        assert agent.poll_interval <= delay <= 1
+        clock.advance(delay)
+        agent.tick_once()
+        assert clock.now() - agent._last_hb < agent.heartbeat_interval
+    assert agent._next_poll_delay() > agent.poll_interval
+    bus.push_signal(ControlSignal(worker_id="w1", signal="pause"))
+    agent.tick_once()
+    assert bus.get_workers(["w1"])["w1"]["status"] == "paused"
+    assert agent._next_poll_delay() == agent.poll_interval
+
+
+def test_log_stagger_is_stable_and_flushes_at_deadline(make_bus):
+    from src.clock import FakeClock
+    from src.worker_agent import WorkerAgent
+
+    clock = FakeClock(100)
+    bus = make_bus()
+    agent = WorkerAgent("w1", bus, clock=clock)
+    assert 3.5 <= agent._log_interval <= 5
+    assert 32 <= agent._log_threshold <= 40
+    assert agent._log_interval == WorkerAgent("w1", bus, clock=clock)._log_interval
+    assert agent._log_interval != WorkerAgent("w2", bus, clock=clock)._log_interval
+    agent._publish_worker_log_lines(_job(), ["普通日志"])
+    clock.advance(agent._log_interval - 0.01)
+    agent._pump_logs()
+    assert not bus.read_persistence_batch(1)
+    clock.advance(0.02)
+    agent._pump_logs()
+    assert bus.read_persistence_batch(1)[0][1]["lines"] == ["普通日志"]

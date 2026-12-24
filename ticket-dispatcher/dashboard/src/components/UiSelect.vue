@@ -26,7 +26,7 @@
     </svg>
   </button>
 
-  <Teleport to="body">
+  <Teleport :to="menuTarget">
     <Transition name="ui-select-popover">
       <div
         v-if="open"
@@ -104,6 +104,7 @@ const props = defineProps({
   searchPlaceholder: { type: String, default: '搜索选项' },
   emptyText: { type: String, default: '没有匹配的选项' },
   multiple: { type: Boolean, default: false },
+  menuTarget: { type: String, default: 'body' },
 })
 
 const emit = defineEmits(['update:modelValue', 'change'])

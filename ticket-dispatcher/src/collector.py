@@ -1,19 +1,14 @@
-"""结果收集器（替代 engine）。
-
-降级后没有调度循环——这只是一个被动后台线程：
-  1. drain bus 的 AttemptResult → 落 SQLite 历史 + 广播 job_result 事件
-  2. drain worker 生命周期事件 → 落 SQLite
-
-无 tick、无模式切换、无 worker 分配、无防重。worker 的实时状态由 bus 心跳
-（list_workers）直接表达，API 直接读，不经这里。
+"""结果服务负责核单与通知，日志服务负责 Worker 事件持久化。
+开发环境保留同进程模式。日志中的补充成功信号交回结果队列单点处理。
 """
 from __future__ import annotations
 from concurrent.futures import Future, ThreadPoolExecutor
 import logging
+import os
 import re
 import time
 
-from .bus import Bus, get_bus
+from .bus import Bus, get_bus, worker_heartbeats
 from .models import AttemptResult
 from .notify import Notifier
 from .store import Store
@@ -27,17 +22,29 @@ _BILITICKET_ORDER_RESTART_RECOVERY_WINDOW = 24 * 60 * 60
 # 若 Worker 已离线且该事件在进程退出时丢失，短暂等待后允许订单核对继续，
 # 避免成功结果因空订单号永久不进入审计。
 _BILITICKET_OUTPUT_COMPLETE_GRACE = 15.0
-# 订单核对是外部 HTTP I/O。6 路足以覆盖本次每分钟 32 笔的峰值，又不会在
-# 2 核 API 主机上制造几十个同时请求；最多只预排一轮，避免未来数百任务时
-# ThreadPoolExecutor 的内部队列无界增长。
+# 外部查单并发独立于后台审计查询，未配置时保持原有 6 路。
 _BILITICKET_ORDER_WORKERS = 6
-_BILITICKET_ORDER_MAX_IN_FLIGHT = _BILITICKET_ORDER_WORKERS * 2
 # 云释放包含阿里云 API 与防火墙清理，独立限为 3 路，不能阻塞订单确认循环。
 _CLOUD_RELEASE_WORKERS = 3
 
 
+def _order_workers() -> int:
+    try:
+        count = int(os.getenv("BILITICKET_ORDER_WORKERS", str(_BILITICKET_ORDER_WORKERS)))
+        if 1 <= count <= 12:
+            return count
+    except ValueError:
+        pass
+    log.warning("BILITICKET_ORDER_WORKERS 应为 1 至 12 的整数，使用默认值 %d", _BILITICKET_ORDER_WORKERS)
+    return _BILITICKET_ORDER_WORKERS
+
+
 class Collector:
-    def __init__(self, bus: Bus = None, store: Store = None, notifier: Notifier = None):
+    def __init__(self, bus: Bus = None, store: Store = None, notifier: Notifier = None,
+                 *, role: str = "combined"):
+        if role not in ("combined", "logs", "results"):
+            raise ValueError(role)
+        self.role = role
         self.bus = bus or get_bus()
         self.store = store or Store()
         # 购票后统一推送：成败结果都经这里，一处发推送 = 全 worker 生效（见 src/notify.py）
@@ -45,8 +52,10 @@ class Collector:
         self._running = False
         self._last_event_seq = 0   # Lua 增量过滤用的 seq 游标
         # Biliticket 的订单核对只在开票后运行，网络请求放在线程里，不能阻塞结果收集。
+        workers = _order_workers()
+        self._order_max_in_flight = workers * 2
         self._biliticket_order_pool = ThreadPoolExecutor(
-            max_workers=_BILITICKET_ORDER_WORKERS,
+            max_workers=workers,
             thread_name_prefix="biliticket-order",
         )
         self._cloud_release_pool = ThreadPoolExecutor(
@@ -59,11 +68,13 @@ class Collector:
         # 订单列表已确认、但 Worker 原始日志仍在回流的任务。严格匹配证据先暂存，
         # 正常等待 output_complete；事件丢失或心跳卡住时由短宽限期兜底完成。
         self._biliticket_order_confirmed: dict[str, tuple[dict, dict]] = {}
-        self._biliticket_order_last_scan = 0.0
+        if role == "logs":
+            return
         now = time.time()
-        for row in self.store.get_unresolved_biliticket_results(
-            now - _BILITICKET_ORDER_RESTART_RECOVERY_WINDOW
-        ):
+        since = now - _BILITICKET_ORDER_RESTART_RECOVERY_WINDOW
+        rows = (self.store.get_unresolved_biliticket_results(since, limit=10000)
+                if role == "results" else self.store.get_unresolved_biliticket_results(since))
+        for row in rows:
             job_id = str(row.get("job_id") or "")
             if job_id:
                 # 重启后重新给近期遗留结果一个完整查单窗口，不能沿用已经过期的
@@ -74,24 +85,49 @@ class Collector:
 
     def start(self):
         self._running = True
-        log.info("Collector 启动：drain results + worker events → store")
-        while self._running:
-            try:
-                self._drain_results()
-                self._drain_worker_events()
-                self._poll_biliticket_order_checks()
-                self._flush_biliticket_order_confirmed()
-                self._schedule_biliticket_order_checks()
-                time.sleep(0.2)
-            except KeyboardInterrupt:
-                break
-            except Exception as e:  # noqa: BLE001
-                log.error("Collector 异常: %s", e, exc_info=True)
-                time.sleep(1)
-        self._shutdown()
+        log.info("Collector 启动，角色 %s", self.role)
+        try:
+            while self._running:
+                try:
+                    if not self.tick():
+                        time.sleep(0.2)
+                except KeyboardInterrupt:
+                    break
+                except Exception:
+                    log.exception("Collector 处理失败，保留未确认消息")
+                    time.sleep(1)
+        finally:
+            self._shutdown()
+
+    def tick(self) -> bool:
+        """两个服务不交叉消费。日志有积压时连续取批，空闲或写入失败时退让。"""
+        if self.role == "logs":
+            return self._drain_persistence_batch()
+        # 优先处理提示，独立于原始日志队列。提示投递失败不能拖住真实结果。
+        if hasattr(self.bus, "read_order_hints"):
+            self._drain_order_hints()
+        self._drain_results()
+        if self.role == "combined":
+            self._drain_worker_events()
+        self._poll_biliticket_order_checks()
+        self._schedule_biliticket_order_checks()
+        self._flush_biliticket_order_confirmed()
+        return False
 
     def stop(self):
         self._running = False
+
+    def _drain_order_hints(self):
+        processed = []
+        try:
+            for message_id, event in self.bus.read_order_hints(50):
+                if self._detect_biliticket_success_log(event) is False:
+                    break
+                processed.append(message_id)
+            if processed:
+                self.bus.ack_order_hints(processed)
+        except Exception:
+            log.exception("优先订单提示处理失败，保留未确认消息")
 
     def _drain_results(self):
         for _ in range(50):
@@ -103,12 +139,29 @@ class Collector:
                 break
             self.bus.ack_result()
 
+    def _save_result(self, result: AttemptResult, *, request_release: bool, confirmation=None) -> bool:
+        from .public_task_state import persist_public_task_result
+
+        deferred = self.role == "results" and request_release and result.success
+        record = getattr(self.store, "record_dispatch_result", None)
+        if self.role == "results" and callable(record):
+            return record(result, request_release=deferred, confirmation=confirmation)
+        if not self.store.record_result(result):
+            return False
+        persist_public_task_result(result, request_release=deferred)
+        if confirmation:
+            return self.store.record_worker_logs(
+                result.worker_id, job_id=result.job_id, task_id=result.task_id,
+                lines=confirmation["lines"], ts=confirmation["ts"], source_event_uid=confirmation["event_uid"],
+            )
+        return True
+
     def _process_result(self, result: AttemptResult) -> bool | None:
         if str(result.task_id or "").startswith("cpp-task-"):
             from .cpp_business.cloud_execution import handle_result
             from .cpp_business.router import repository as cpp_repository
 
-            processed = handle_result(cpp_repository, result)
+            processed = handle_result(cpp_repository, result, defer_release=self.role == "results")
             if processed:
                 self.bus.publish({
                     "type": "cpp_job_result", "job_id": result.job_id,
@@ -122,17 +175,12 @@ class Collector:
         existing = self.store.get_result(result.job_id)
         if existing and bool(existing.get("success")):
             if result.success and result.order_id and not existing.get("order_id"):
-                if not self.store.record_result(result):
+                if not self._save_result(result, request_release=not is_biliticket):
                     return None
-                from .public_task_state import persist_public_task_result
-
-                persist_public_task_result(result)
                 if is_biliticket:
                     self._queue_biliticket_order_check(result)
                 elif float(result.order_created_at or 0) > 0:
                     self._clear_biliticket_order_check(result.job_id)
-                else:
-                    self._queue_biliticket_order_check(result)
                 self.bus.publish({
                     "type": "job_result",
                     "job_id": result.job_id,
@@ -151,7 +199,7 @@ class Collector:
                 )
                 if not is_biliticket:
                     self._notify_result(result)
-            elif result.success and (
+            elif is_biliticket and result.success and (
                 not existing.get("order_id")
                 or not float(existing.get("order_created_at") or 0)
             ):
@@ -164,18 +212,11 @@ class Collector:
 
         log.info("收到结果: job=%s success=%s order=%s reason=%s",
                  result.job_id, result.success, result.order_id, result.reason)
-        if not self.store.record_result(result):
+        if not self._save_result(result, request_release=not is_biliticket):
             return None
-        from .public_task_state import persist_public_task_result
-
-        persist_public_task_result(result)
         if result.success and is_biliticket:
             # Biliticket 的原始结果只证明黑盒输出已结束；订单列表核对完成前
             # 不推送、不释放云服务器。
-            self._queue_biliticket_order_check(result)
-        elif result.success and (
-            not result.order_id or not float(result.order_created_at or 0)
-        ):
             self._queue_biliticket_order_check(result)
         self.bus.publish({
             "type": "job_result",
@@ -192,7 +233,9 @@ class Collector:
         return True
 
     def _release_cloud_after_success(self, result: AttemptResult) -> None:
-        """把成功后的云释放交给独立有界池，立即让出 Collector 主循环。"""
+        """拆分时释放意图已随成功状态持久化，由云服务领取。"""
+        if self.role == "results":
+            return
         try:
             self._cloud_release_pool.submit(
                 self._release_cloud_after_success_now,
@@ -270,13 +313,12 @@ class Collector:
         return True
 
     def _queue_biliticket_order_check(self, result: AttemptResult) -> None:
-        attempt = self.store.get_attempt(result.job_id) or {}
-        if str(attempt.get("program") or "").lower() != "biliticket":
+        # 调用方已核对任务类型，重复提示无需再次查库或延长发现窗口。
+        if result.job_id in self._biliticket_order_pending:
             return
-        self._biliticket_order_pending[result.job_id] = (
-            time.time() + _BILITICKET_ORDER_LOOKUP_WINDOW
-        )
-        self._biliticket_order_next_check.setdefault(result.job_id, 0.0)
+        now = time.time()
+        self._biliticket_order_pending[result.job_id] = now + _BILITICKET_ORDER_LOOKUP_WINDOW
+        self._biliticket_order_next_check[result.job_id] = now
         log.info("Biliticket 成功结果资料待补齐，已进入后台订单核对: job=%s", result.job_id)
 
     def _clear_biliticket_order_check(self, job_id: str) -> None:
@@ -284,65 +326,41 @@ class Collector:
         self._biliticket_order_next_check.pop(job_id, None)
         self._biliticket_order_confirmed.pop(job_id, None)
 
-    def _biliticket_worker_is_active(self, job_id: str, attempt: dict) -> bool:
-        list_workers = getattr(self.bus, "list_workers", None)
-        if not callable(list_workers):
-            return False
-        worker_id = str(attempt.get("worker_id") or "")
-        worker = (list_workers() or {}).get(worker_id) or {}
-        return (
-            str(worker.get("current_job_id") or "") == str(job_id)
-            and str(worker.get("status") or "").lower() in ("busy", "paused")
-        )
-
-    def _biliticket_output_is_complete(self, job_id: str, attempt: dict) -> bool:
-        if float(attempt.get("output_completed_at") or 0) > 0:
-            return True
-        latest = self.store.get_attempt(job_id) or {}
-        return float(latest.get("output_completed_at") or 0) > 0
-
-    def _biliticket_output_is_settled(self, job_id: str, attempt: dict) -> bool:
-        """确认不会再有原始输出回流；兼容 Worker 退出时漏掉完成事件。"""
-        worker_active = self._biliticket_worker_is_active(job_id, attempt)
-        if self._biliticket_output_is_complete(job_id, attempt) and not worker_active:
-            return True
-        result = self.store.get_result(job_id) or {}
-        result_ts = float(result.get("ts") or 0)
-        # 结构化成功已经落库且平台订单严格匹配后，15 秒足够最后一批 stdout
-        # 通过独立事件通道回流。超过宽限期仍无完成标记时，视为完成事件或
-        # Worker 心跳丢失，不能再让真实订单永久卡住。
-        return (
-            bool(result.get("success"))
-            and result_ts > 0
-            and time.time() - result_ts >= _BILITICKET_OUTPUT_COMPLETE_GRACE
-        )
-
-    def _stage_or_process_biliticket_order_match(
-        self, job_id: str, attempt: dict, match: dict
+    def _process_biliticket_order_match(
+        self, job_id: str, attempt: dict, match: dict, *, defer=False,
     ) -> None:
-        # 只有 Worker 已结束时才能处理订单列表确认。即使已收到结构化成功结果，
-        # 只要心跳仍显示该 job 活跃，就继续等待原始 stdout 全部回流。
-        if self._biliticket_output_is_settled(job_id, attempt):
-            self._process_biliticket_order_match(job_id, attempt, match)
-            return
+        # 已有严格匹配证据，不再重复查询平台。一个调度周期的回执合并检查。
         self._biliticket_order_confirmed[job_id] = (dict(attempt), dict(match))
-        # 已拿到严格匹配的平台证据后不再受“未找到订单”的15分钟发现窗口影响。
         self._biliticket_order_pending[job_id] = float("inf")
-        log.info(
-            "Biliticket 平台订单已确认，等待黑盒结束并完成原始日志回流: job=%s",
-            job_id,
-        )
+        if not defer:
+            self._flush_biliticket_order_confirmed()
 
     def _flush_biliticket_order_confirmed(self) -> None:
-        for job_id, (attempt, match) in list(
-            self._biliticket_order_confirmed.items()
-        ):
-            if self._biliticket_output_is_settled(job_id, attempt):
-                # 先移出暂存，避免 _process_result 中的清理与本轮迭代互相覆盖。
-                self._biliticket_order_confirmed.pop(job_id, None)
-                self._process_biliticket_order_match(job_id, attempt, match)
+        waiting = self._biliticket_order_confirmed
+        if not waiting:
+            return
+        states = self.store.order_output_states(waiting)
+        # 仅已收到输出完成标记的任务需要检查心跳，其他任务只检查原有宽限期。
+        workers = worker_heartbeats(self.bus, (
+            attempt.get("worker_id") for job_id, (attempt, _) in waiting.items()
+            if states.get(job_id, (False,))[0]
+        ))
+        for job_id, (attempt, match) in list(waiting.items()):
+            complete, success, result_ts = states.get(job_id, (False, False, 0))
+            worker = workers.get(attempt.get("worker_id")) or {}
+            active = (
+                str(worker.get("current_job_id") or "") == job_id
+                and str(worker.get("status") or "").lower() in ("busy", "paused")
+            )
+            # 结构化成功且平台订单严格匹配后，保留完成事件丢失时的宽限期兜底。
+            grace_elapsed = (
+                success and result_ts > 0
+                and time.time() - result_ts >= _BILITICKET_OUTPUT_COMPLETE_GRACE
+            )
+            if (complete and not active) or grace_elapsed:
+                self._commit_biliticket_order_match(job_id, attempt, match)
 
-    def _detect_biliticket_success_log(self, event: dict) -> None:
+    def _detect_biliticket_success_log(self, event: dict) -> bool | None:
         from .driver.biliticket import is_biliticket_success_text
 
         lines = [str(line or "") for line in event.get("lines") or []]
@@ -368,18 +386,16 @@ class Collector:
             reason="ok",
             buyers_secured=list(attempt.get("buyer_ids") or []),
         )
-        self._process_result(result)
+        if self.role == "logs":
+            # 投递失败时保留原日志消息。结果消费者按 job_id 处理重放。
+            self.bus.push_result(result)
+        else:
+            return self._process_result(result) is not None
 
-    def _process_biliticket_order_match(
-        self, job_id: str, attempt: dict, match: dict
-    ) -> None:
-        if not self._biliticket_output_is_settled(job_id, attempt):
-            self._biliticket_order_confirmed[job_id] = (dict(attempt), dict(match))
-            self._biliticket_order_pending[job_id] = float("inf")
-            log.info("Biliticket 订单确认等待原始日志完成: job=%s", job_id)
-            return
+    def _commit_biliticket_order_match(self, job_id: str, attempt: dict, match: dict) -> None:
         existing = self.store.get_result(job_id)
         if existing and not bool(existing.get("success")):
+            self._clear_biliticket_order_check(job_id)
             return
         matched_order_id = str(match.get("order_id") or "")
         matched_created_at = float(match.get("created_at") or 0)
@@ -391,6 +407,7 @@ class Collector:
                 existing_order_id,
                 matched_order_id,
             )
+            self._clear_biliticket_order_check(job_id)
             return
         if (
             existing_order_id
@@ -432,11 +449,24 @@ class Collector:
         )
         if detected_status["account_id"] and int(detected_status["status"] or 0) > 0:
             self.store.record_order_statuses([detected_status])
-        if not self.store.record_result(result):
+        confirmation_line = (
+            "[ticket-dispatcher] 已通过账号订单列表确认 Biliticket 抢票成功，"
+            f"订单号 {result.order_id}，正在自动释放云服务器"
+        )
+        confirmation_ts = time.time()
+        confirmation = {
+            "type": "worker_log",
+            "worker_id": result.worker_id,
+            "job_id": job_id,
+            "task_id": result.task_id,
+            "lines": [confirmation_line],
+            "ts": confirmation_ts,
+            "collector_persisted": True,
+            "event_uid": f"confirmed-{job_id}",
+        }
+        if not self._save_result(result, request_release=True, confirmation=confirmation):
+            log.error("Biliticket 确认结果写入失败，等待重试: job=%s", job_id)
             return
-        from .public_task_state import persist_public_task_result
-
-        persist_public_task_result(result)
         self._clear_biliticket_order_check(job_id)
         self.bus.publish({
             "type": "job_result",
@@ -449,30 +479,7 @@ class Collector:
             "detail": result.detail,
             "order_created_at": result.order_created_at,
         })
-        confirmation_line = (
-            "[ticket-dispatcher] 已通过账号订单列表确认 Biliticket 抢票成功，"
-            f"订单号 {result.order_id}，正在自动释放云服务器"
-        )
-        confirmation_ts = time.time()
-        if not self.store.record_worker_logs(
-            result.worker_id,
-            job_id=job_id,
-            task_id=result.task_id,
-            lines=[confirmation_line],
-            ts=confirmation_ts,
-        ):
-            log.error("Biliticket 订单确认日志落库失败，暂不释放云服务器: job=%s", job_id)
-            self._queue_biliticket_order_check(result)
-            return
-        self.bus.publish({
-            "type": "worker_log",
-            "worker_id": result.worker_id,
-            "job_id": job_id,
-            "task_id": result.task_id,
-            "lines": [confirmation_line],
-            "ts": confirmation_ts,
-            "collector_persisted": True,
-        })
+        self.bus.publish(confirmation)
         self._notify_result(result)
         self._release_cloud_after_success(result)
 
@@ -485,36 +492,44 @@ class Collector:
             self._biliticket_order_next_check[job_id] = (
                 now + _BILITICKET_ORDER_RETRY_INTERVAL
             )
-            attempt = self.store.get_attempt(job_id) or {}
             try:
                 match = future.result()
             except Exception as exc:  # noqa: BLE001
                 log.warning("Biliticket 订单核对失败，稍后重试: job=%s error=%s", job_id, exc)
                 continue
             if match:
-                self._stage_or_process_biliticket_order_match(job_id, attempt, match)
+                attempt = self.store.get_attempt(job_id) or {}
+                self._process_biliticket_order_match(job_id, attempt, match, defer=True)
             elif now >= self._biliticket_order_pending.get(job_id, float("inf")):
                 self._clear_biliticket_order_check(job_id)
                 log.warning("Biliticket 订单号核对超时: job=%s", job_id)
 
     def _schedule_biliticket_order_checks(self) -> None:
         now = time.time()
-        if now - self._biliticket_order_last_scan < 1:
+        available = self._order_max_in_flight - len(self._biliticket_order_futures)
+        if available <= 0 or not self._biliticket_order_pending:
             return
-        self._biliticket_order_last_scan = now
         from .biliticket_order import verify_biliticket_order
 
-        # 成功结果出现后立即查询平台订单；严格匹配证据可以先暂存，最终落库、
-        # 推送和释放仍由 _biliticket_output_is_settled 的日志宽限期控制。
+        # 每轮回收完成名额后立即补位，按应查时间排队，避免重试反复挤占新订单。
+        due = []
         for job_id, expires_at in list(self._biliticket_order_pending.items()):
-            if len(self._biliticket_order_futures) >= _BILITICKET_ORDER_MAX_IN_FLIGHT:
-                break
-            if job_id in self._biliticket_order_confirmed:
+            if job_id in self._biliticket_order_confirmed or job_id in self._biliticket_order_futures:
                 continue
+            if now >= expires_at:
+                self._clear_biliticket_order_check(job_id)
+                log.warning("Biliticket 订单号核对超时: job=%s", job_id)
+                continue
+            next_check = self._biliticket_order_next_check.get(job_id, 0)
+            if next_check <= now:
+                due.append((next_check, job_id))
+        due.sort(key=lambda item: item[0])
+        for _, job_id in due:
+            if available <= 0:
+                break
             result = self.store.get_result(job_id) or {}
             if (
-                now >= expires_at
-                or not bool(result.get("success"))
+                not bool(result.get("success"))
                 or (
                     bool(result.get("order_id"))
                     and float(result.get("order_created_at") or 0) > 0
@@ -523,16 +538,12 @@ class Collector:
                 self._clear_biliticket_order_check(job_id)
                 continue
             attempt = self.store.get_attempt(job_id) or {}
-            if (
-                job_id in self._biliticket_order_futures
-                or now < self._biliticket_order_next_check.get(job_id, 0)
-            ):
-                continue
             if result.get("ts"):
                 attempt["result_ts"] = float(result["ts"])
             if str(attempt.get("program") or "").lower() != "biliticket":
                 self._clear_biliticket_order_check(job_id)
                 continue
+            available -= 1
             self._biliticket_order_futures[job_id] = (
                 self._biliticket_order_pool.submit(
                     verify_biliticket_order,
@@ -543,6 +554,9 @@ class Collector:
 
     def _drain_worker_events(self):
         if getattr(self.bus, "supports_durable_events", False):
+            if callable(getattr(self.bus, "read_persistence_batch", None)):
+                self._drain_persistence_batch()
+                return
             # Redis Stream 是可靠持久化队列：逐条落库，成功后才 ack。与用于 UI
             # 回放的 1000 条 List 解耦，Collector 阻塞时也不会丢失日志尾部。
             for _ in range(500):
@@ -565,16 +579,51 @@ class Collector:
             if seq > self._last_event_seq:
                 self._last_event_seq = seq
 
-    def _persist_worker_event(self, ev: dict) -> bool:
-        worker_types = {"worker_registered", "worker_offline", "worker_error"}
-        seq = ev.get("seq", 0)
-        etype = ev.get("type", "")
-        is_cpp_event = (
+    @staticmethod
+    def _is_cpp_event(ev: dict) -> bool:
+        return (
             str(ev.get("task_id") or "").startswith("cpp-task-")
             or str(ev.get("worker_id") or "").startswith("cpp-cloud-")
             or str(ev.get("program") or "").lower() == "cppticket"
         )
-        if is_cpp_event:
+    def _drain_persistence_batch(self) -> bool:
+        records = self.bus.read_persistence_batch(256)
+        finished = []
+        logs = []
+
+        def flush_logs() -> bool:
+            if not logs:
+                return True
+            events = [event for _, event in logs]
+            if not self.store.record_worker_log_events(events):
+                return False
+            for message_id, event in logs:
+                # 兼容尚未升级、不发送独立提示的 Worker。
+                if not event.get("order_hint"):
+                    self._detect_biliticket_success_log(event)
+                finished.append(message_id)
+            logs.clear()
+            return True
+
+        try:
+            for message_id, event in records:
+                if (event.get("type") == "worker_log" and not self._is_cpp_event(event)
+                        and not event.get("collector_persisted")):
+                    logs.append((message_id, event))
+                    continue
+                if not flush_logs() or not self._persist_worker_event(event):
+                    return False
+                finished.append(message_id)
+            return flush_logs() and bool(finished)
+        finally:
+            # 只确认已落库的前缀。异常或重启后，未确认事件仍从 Redis 继续处理。
+            self.bus.ack_persistence_batch(finished)
+
+    def _persist_worker_event(self, ev: dict) -> bool:
+        seq = ev.get("seq", 0)
+        worker_types = {"worker_registered", "worker_offline", "worker_error"}
+        etype = ev.get("type", "")
+        if self._is_cpp_event(ev):
             from .cpp_business.cloud_execution import handle_worker_event
             from .cpp_business.router import repository as cpp_repository
 
@@ -632,4 +681,5 @@ class Collector:
         # 已确认订单绝不能因 API 正常重启而跳过服务器释放；最多 3 路并发，
         # 等待队列收口后再关闭 Store，避免后台线程写已关闭的 SQLite 连接。
         self._cloud_release_pool.shutdown(wait=True, cancel_futures=False)
-        self.store.close()
+        if self.role == "combined":
+            self.store.close()

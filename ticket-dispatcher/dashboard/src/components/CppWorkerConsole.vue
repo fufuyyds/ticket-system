@@ -5,14 +5,17 @@
     :cpp-refresh="refreshCppConsole"
     :cpp-task-action="actCppTask"
     :cpp-task-logs="loadCppTaskLogs"
+    :cpp-log-connected="logConnected"
+    :cpp-select-log="selectCppLog"
     :cpp-worker-logs="workerLogs"
     :cpp-update-worker-logs="updateCppWorkerLogs"
   />
 </template>
 
 <script setup>
-import { onMounted, onUnmounted, reactive, watch } from 'vue'
+import { onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { api, connectCppLogWs } from '../api.js'
+import { appendLiveLogs, liveLogEntries } from '../logSnapshot.js'
 import { cppWorkerLogEntries } from '../cppWorkerLogAdapter.js'
 import WorkerConsole from './WorkerConsole.vue'
 import { useSchedulerStore } from '../stores/scheduler.js'
@@ -21,6 +24,13 @@ const store = useSchedulerStore()
 const snapshot = reactive({ tasks: [], workers: {}, owners: [], loaded: false })
 const workerLogs = reactive({})
 let cppLogSocket = null
+const logConnected = ref(false)
+let selectedWorker = ''
+
+function selectCppLog(id) {
+  selectedWorker = id
+  cppLogSocket?.setLogWorker(id)
+}
 
 function timestampSeconds(value) {
   const numeric = Number(value)
@@ -58,6 +68,9 @@ function mapTask(task, accountById) {
   const buyers = Array.isArray(task.buyers) ? task.buyers : (account.buyers || [])
   return {
     task_id: String(task.task_id),
+    account_id: String(task.account_id || ''),
+    demand_key: String(task.demand_key || ''),
+    cpp_success_confirmed: status === 'success',
     created_at: task.created_at,
     status,
     job_id: workerId || (status === 'pending_review' ? '' : String(task.task_id)),
@@ -138,23 +151,17 @@ async function actCppTask(taskId, action) {
   return refreshCppConsole()
 }
 
-async function loadCppTaskLogs(taskId) {
-  const payload = await api.cppTaskLogs(taskId)
+async function loadCppTaskLogs(taskId, cursor) {
+  const payload = await api.cppTaskLogs(taskId, cursor)
+  if ('has_more' in payload) return payload
   return { ...payload, lines: cppWorkerLogEntries(payload) }
 }
 
 function receiveCppWorkerLog(event) {
   if (event.type !== 'cpp_worker_log') return
   const workerId = String(event.worker_id || '')
-  if (!workerId) return
-  const current = workerLogs[workerId] || []
-  const serverLines = current.map(entry => entry.line).concat(event.lines || [])
-  const entries = cppWorkerLogEntries({ lines: serverLines }).map(entry => ({
-    ...entry,
-    ts: event.ts,
-    task_id: event.task_id,
-  }))
-  workerLogs[workerId] = entries
+  if (!workerId || workerId !== selectedWorker) return
+  workerLogs[workerId] = appendLiveLogs(workerLogs[workerId] || [], liveLogEntries(event))
 }
 
 function updateCppWorkerLogs(workerId, entries) {
@@ -163,7 +170,8 @@ function updateCppWorkerLogs(workerId, entries) {
 
 onMounted(() => {
   hydrateCppSnapshot()
-  cppLogSocket = connectCppLogWs(receiveCppWorkerLog)
+  cppLogSocket = connectCppLogWs(receiveCppWorkerLog, ok => { logConnected.value = ok })
+  cppLogSocket.setLogWorker(selectedWorker)
 })
 
 watch(() => store.cppSnapshot, snapshotValue => hydrateCppSnapshot(snapshotValue), { deep: true })

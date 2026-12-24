@@ -85,11 +85,11 @@ test('切页、预热和后台刷新同时读取重叠部分时共享请求', as
   await Promise.all(requests)
 })
 
-test('收益和管理合并快照覆盖依赖，手动刷新跳过有效期', async () => {
+test('收益与复盘分别刷新，管理快照覆盖依赖，手动刷新跳过有效期', async () => {
   const calls = []
   const coordinator = createNavigationDataCoordinator({ loadParts: async parts => calls.push(parts) })
   await coordinator.ensure(['revenue', 'audit', 'management', 'adminUsers', 'ticketCatalog'])
-  assert.deepEqual(calls, [['revenue', 'management']])
+  assert.deepEqual(calls, [['revenue', 'audit', 'management']])
   await coordinator.ensure(['audit', 'adminUsers', 'ticketCatalog'])
   assert.equal(calls.length, 1)
   await coordinator.ensure(['audit'], { force: true })

@@ -16,7 +16,8 @@ T = TypeVar("T")
 
 
 class ReadSnapshotCache:
-    def __init__(self):
+    def __init__(self, *, max_entries: int | None = None):
+        self._max_entries = max_entries
         self._condition = threading.Condition(threading.RLock())
         self._entries: dict[object, tuple[float, object]] = {}
         self._loading: set[object] = set()
@@ -50,6 +51,8 @@ class ReadSnapshotCache:
         with self._condition:
             current_version = (self._epoch, self._versions.get(namespace, 0))
             if current_version == load_version:
+                if self._max_entries and key not in self._entries and len(self._entries) >= self._max_entries:
+                    self._entries.pop(next(iter(self._entries)))
                 self._entries[key] = (time.monotonic(), deepcopy(value))
             self._loading.discard(key)
             self._condition.notify_all()

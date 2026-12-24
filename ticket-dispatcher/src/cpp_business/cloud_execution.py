@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime
 
+from src.bus import worker_heartbeats
 from src.cloud import AliyunConfig, AliyunEcsClient, allow_redis_from_ip, delete_redis_firewall_for_ip
 from src.driver.cppticket import cppticket_config
 from src.models import AttemptResult, ControlSignal, Job
@@ -260,7 +261,7 @@ def _wait_and_dispatch(repository, task: dict, session_snapshot: dict, account: 
         while time.time() <= deadline:
             if not still_active():
                 return
-            worker = (bus.list_workers() or {}).get(worker_id)
+            worker = worker_heartbeats(bus, [worker_id]).get(worker_id)
             if worker and worker.get("status") != "offline":
                 job = _validated_job(task, account, session_snapshot, worker_id, ticket)
                 repository.update_task_execution(
@@ -435,6 +436,8 @@ def release_task(repository, task: dict, *, reason: str = "manual") -> dict:
     public_ip = str(cloud.get("public_ip") or "")
     if public_ip:
         cloud["redis_firewall_delete"] = delete_redis_firewall_for_ip(public_ip, AliyunConfig.from_env().redis_port)
+    cloud.pop("release_error", None)
+    cloud.pop("release_error_at", None)
     cloud.update({"released_at": time.time(), "release_reason": reason, "release_state": "released"})
     # 云服务器已经释放不等于订单不存在。成功任务在人工释放或成功后自动释放时，
     # 必须保留 success，避免审计、收益和下单时间图把真实成功订单过滤掉。
@@ -443,7 +446,7 @@ def release_task(repository, task: dict, *, reason: str = "manual") -> dict:
         task["task_id"],
         status="success" if succeeded else "terminated",
         message="CPP 抢票成功，云服务器已释放" if succeeded else "CPP 抢票服务器已释放",
-        worker_id=worker_id, job_id="", cloud=cloud,
+        worker_id=worker_id, job_id=job_id if reason == "job_success" else "", cloud=cloud,
     )
 
 
@@ -469,12 +472,15 @@ def _mark_success_release_pending(repository, task_id: str, result: AttemptResul
     if not current:
         return None
     cloud = dict(current.get("cloud") or {})
+    attempts = int(cloud.get("release_attempts") or 0) + 1
+    retry = _retryable_release_error(exc) and attempts < _SUCCESS_RELEASE_RETRY_ATTEMPTS
     cloud.update({
-        "release_state": "retrying" if _retryable_release_error(exc) else "failed",
+        "release_attempts": attempts,
+        "release_state": "retrying" if retry else "failed",
         "release_error": str(exc),
         "release_error_at": time.time(),
     })
-    message = "CPP 抢票成功，正在等待云服务器可释放" if _retryable_release_error(exc) else f"CPP 抢票成功，服务器释放失败：{exc}"
+    message = "CPP 抢票成功，正在等待云服务器可释放" if retry else f"CPP 抢票成功，服务器释放失败：{exc}"
     return repository.update_task_execution(
         task_id, status="success", message=message,
         worker_id=result.worker_id or str(current.get("worker_id") or ""),
@@ -523,33 +529,87 @@ def handle_worker_event(repository, event: dict) -> bool:
     task_id = str(event.get("task_id") or "")
     if not task_id.startswith("cpp-task-"):
         return False
-    task = repository.task(task_id)
-    if not task:
-        return True
     if event.get("type") == "job_started":
-        repository.update_task_execution(
-            task_id, status="running", message="cppticket 1.0.9 已在 CPP 云服务器启动",
-            worker_id=str(event.get("worker_id") or task.get("worker_id") or ""),
-            job_id=str(event.get("job_id") or task.get("job_id") or ""), cloud=task.get("cloud") or {},
+        repository.mark_task_job_started(
+            task_id, str(event.get("job_id") or ""), str(event.get("worker_id") or ""),
         )
     elif event.get("type") == "worker_log":
-        repository.append_task_logs(task_id, task["account_id"], event.get("lines") or [])
+        task = repository.task(task_id)
+        if task:
+            repository.append_task_logs(
+                task_id, task["account_id"], event.get("lines") or [],
+                event_uid=event.get("event_uid"), ts=event.get("ts"), line_ts=event.get("line_ts"),
+            )
     return True
 
 
-def handle_result(repository, result: AttemptResult) -> bool:
+def reconcile_success_releases(repository) -> None:
+    """云服务每轮最多同时释放三台 CPP 实例，失败状态写回原任务。"""
+    def release(snapshot):
+        task_id = snapshot["task_id"]
+        try:
+            current = repository.task(task_id)
+            cloud = (current or {}).get("cloud") or {}
+            if (not current or current["status"] != "success" or cloud.get("released_at")
+                    or cloud.get("release_state") not in {"pending", "retrying"}
+                    or cloud.get("release_reason") != "job_success"
+                    or cloud.get("instance_id") != snapshot["cloud"]["instance_id"]
+                    or current.get("job_id") != snapshot.get("job_id")):
+                return
+            try:
+                release_task(repository, current, reason="job_success")
+            except Exception as exc:
+                result = AttemptResult(task_id=task_id, worker_id=current["worker_id"],
+                                       job_id=current["job_id"], success=True,
+                                       order_id=current.get("order_id") or "")
+                _mark_success_release_pending(repository, task_id, result, exc)
+        finally:
+            with _SUCCESS_RELEASE_RETRY_LOCK:
+                _SUCCESS_RELEASE_RETRY_TASK_IDS.discard(task_id)
+
+    for task in repository.pending_success_releases():
+        cloud = task["cloud"]
+        if time.time() - float(cloud.get("release_error_at") or 0) < _SUCCESS_RELEASE_RETRY_INTERVAL:
+            continue
+        with _SUCCESS_RELEASE_RETRY_LOCK:
+            if len(_SUCCESS_RELEASE_RETRY_TASK_IDS) >= 3:
+                return
+            if task["task_id"] in _SUCCESS_RELEASE_RETRY_TASK_IDS:
+                continue
+            _SUCCESS_RELEASE_RETRY_TASK_IDS.add(task["task_id"])
+        threading.Thread(target=release, args=(task,), name="cpp-release", daemon=True).start()
+
+
+def handle_result(repository, result: AttemptResult, *, defer_release: bool = False) -> bool:
     if not str(result.task_id or "").startswith("cpp-task-"):
         return False
     task = repository.task_by_job_id(result.job_id) or repository.task(result.task_id)
-    if not task:
+    updated = {}
+    if task and defer_release:
+        if ((task.get("job_id") and task["job_id"] != result.job_id)
+                or (task.get("worker_id") and task["worker_id"] != result.worker_id)):
+            # 旧 Worker 的迟到结果不能释放新实例。
+            task = None
+        elif task.get("status") == "success" and (not result.success or task.get("order_id")):
+            return False
+    if task:
+        cloud = dict(task.get("cloud") or {})
+        if (defer_release and result.success and cloud.get("instance_id")
+                and not cloud.get("released_at") and not cloud.get("release_requested_at")):
+            cloud.update(release_requested_at=time.time(), release_state="pending",
+                         release_reason="job_success")
+        updated = repository.update_task_execution(
+            task["task_id"], status="success" if result.success else "failed",
+            message=("CPP 抢票成功" if result.success else (result.detail or result.reason or "CPP 抢票失败")),
+            worker_id=result.worker_id, job_id=result.job_id, cloud=cloud, order_id=result.order_id,
+        )
+    if not updated:
+        if result.success:
+            repository.record_archived_success(result.task_id, result.worker_id, result.order_id,
+                                               result.order_created_at or result.ts)
         return True
-    repository.update_task_execution(
-        task["task_id"], status="success" if result.success else "failed",
-        message=("CPP 抢票成功" if result.success else (result.detail or result.reason or "CPP 抢票失败")),
-        worker_id=result.worker_id, job_id=result.job_id, cloud=task.get("cloud") or {}, order_id=result.order_id,
-    )
     repository.audit(task["owner_admin_id"], "CPP Worker", "task_success" if result.success else "task_failed", "task", task["task_id"], result.order_id or result.detail or result.reason)
-    if result.success:
+    if result.success and not defer_release:
         try:
             release_task(repository, repository.task(task["task_id"]), reason="job_success")
             _mark_success_after_release(repository, task["task_id"], result)

@@ -42,7 +42,7 @@ def test_public_query_matches_only_bilibili_account_phone(monkeypatch):
     }
     account = SimpleNamespace(
         account_id="bili_103",
-        phone="159*****328",
+        phone="15996816328",
         owner_admin_id=owner_id,
     )
     monkeypatch.setattr(api_mod, "_public_task_snapshot", lambda: [task])
@@ -71,7 +71,7 @@ def test_public_query_matches_only_bilibili_account_phone(monkeypatch):
 def test_public_query_filters_before_decorating_task_cards(monkeypatch):
     account = SimpleNamespace(
         account_id="bili_103",
-        phone="159*****328",
+        phone="15996816328",
         owner_admin_id=1,
         buyers=[],
     )
@@ -106,6 +106,35 @@ def test_public_query_filters_before_decorating_task_cards(monkeypatch):
 
     assert decorated_inputs == [["matching"]]
     assert [item["task_id"] for item in result["tasks"]] == ["matching"]
+
+
+def test_masked_phone_does_not_expose_other_accounts_tasks(tmp_path, monkeypatch):
+    tasks_path = tmp_path / "tasks.json"
+    first = {"task_id": "first", "account_id": "bili_103", "status": "pending_review", "query_phone": "159*****328"}
+    second = {**first, "task_id": "second", "account_id": "bili_104"}
+    ended = {**first, "task_id": "ended", "status": "success"}
+    save_json_file(str(tasks_path), [first, second, ended])
+    monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
+    monkeypatch.setattr(api_mod, "_public_session", lambda _: {"account_id": "bili_103"})
+    monkeypatch.setattr(api_mod, "_decorate_public_tasks", lambda tasks: tasks)
+
+    assert api_mod.public_query_task({"phone": "15996816328"}) == {"tasks": []}
+    assert [task["task_id"] for task in api_mod.public_query_task({"token": "test-login"})["tasks"]] == ["first"]
+
+
+def test_masked_phone_update_requires_login_to_the_owning_account(monkeypatch):
+    owner = api_mod._legacy_owner_id()
+    target = {"task_id": "target", "account_id": "bili_103", "status": "pending_review",
+              "query_phone": "159*****328", "owner_admin_id": owner}
+    monkeypatch.setattr(api_mod, "_find_public_task", lambda _: target)
+    monkeypatch.setattr(api_mod, "_public_task_account_owner_id", lambda _: owner)
+    monkeypatch.setattr(api_mod, "_public_session", lambda _: {"account_id": "bili_104"})
+    with pytest.raises(HTTPException) as anonymous:
+        api_mod.public_update_task({"phone": "15996816328", "task_id": "target"})
+    assert anonymous.value.status_code == 403
+    with pytest.raises(HTTPException) as other_account:
+        api_mod.public_update_task({"token": "test-login", "task_id": "target"})
+    assert other_account.value.status_code == 404
 
 
 def _ticket_meta(id_bind=0):
@@ -950,72 +979,34 @@ def test_expired_worker_heartbeat_is_always_offline(monkeypatch):
     assert worker["current_job_id"] is None
 
 
-def test_release_all_clouds_requests_every_managed_instance(monkeypatch):
-    tasks = [
-        {"task_id": "t1", "cloud": {"instance_id": "i-1"}},
-        {"task_id": "t2", "cloud": {"instance_id": "i-2"}},
+def test_bulk_release_saves_requests_before_scheduling_and_skips_duplicates(tmp_path, monkeypatch):
+    path = tmp_path / "public_tasks.json"
+    save_json_file(str(path), [
+        {"task_id": "t1", "status": "queued", "cloud": {"instance_id": "i-1"}},
+        {"task_id": "t2", "status": "queued", "cloud": {"instance_id": "i-2"}},
         {"task_id": "done", "cloud": {"instance_id": "i-3", "released_at": 1}},
         {"task_id": "pending", "cloud": {"instance_id": "i-4", "release_requested_at": 1}},
-    ]
-    released = []
-    scheduled = []
-
-    monkeypatch.setattr(api_mod, "_public_task_snapshot", lambda: tasks)
-    monkeypatch.setattr(
-        api_mod,
-        "_request_public_task_cloud_release",
-        lambda task_id, request=None, schedule_release=True: released.append(
-            (task_id, request, schedule_release)
-        ),
-    )
-    monkeypatch.setattr(
-        api_mod,
-        "_schedule_cloud_instances_release_batch",
-        lambda instances, reason="manual": scheduled.append((instances, reason)),
-    )
+    ])
+    monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(path))
     monkeypatch.setattr(api_mod, "_bus", None)
 
-    result = api_mod.admin_release_all_public_task_clouds()
+    def no_cloud_call(*args, **kwargs):
+        pytest.fail("提交批次不应等待云接口")
 
-    assert released == [
-        ("t1", None, False),
-        ("t2", None, False),
-        ("pending", None, False),
-    ]
-    assert scheduled == [([("t1", "i-1"), ("t2", "i-2"), ("pending", "i-4")], "manual")]
-    assert result["requested"] == 3
-    assert result["released"] == 3
-    assert result["failed"] == 0
+    monkeypatch.setattr(api_mod, "_request_public_task_cloud_release", no_cloud_call)
+    monkeypatch.setattr(api_mod, "_schedule_cloud_instances_release_batch", no_cloud_call)
 
+    result = api_mod.admin_release_all_public_task_clouds(body={"task_ids": ["t1", "done", "pending"]})
+    assert result["requested"] == 2
+    assert result["queued"] == 1
+    assert result["already_pending"] == 1
+    again = api_mod.admin_release_all_public_task_clouds(body={"task_ids": ["t1"]})
+    assert (again["queued"], again["already_pending"]) == (0, 1)
 
-def test_release_all_clouds_limits_release_to_requested_task_ids(monkeypatch):
-    tasks = [
-        {"task_id": "selected", "cloud": {"instance_id": "i-selected"}},
-        {"task_id": "other-owner-or-campaign", "cloud": {"instance_id": "i-other"}},
-    ]
-    released = []
-    scheduled = []
-
-    monkeypatch.setattr(api_mod, "_public_task_snapshot", lambda: tasks)
-    monkeypatch.setattr(
-        api_mod,
-        "_request_public_task_cloud_release",
-        lambda task_id, request=None, schedule_release=True: released.append(task_id),
-    )
-    monkeypatch.setattr(
-        api_mod,
-        "_schedule_cloud_instances_release_batch",
-        lambda instances, reason="manual": scheduled.append(instances),
-    )
-    monkeypatch.setattr(api_mod, "_bus", None)
-
-    result = api_mod.admin_release_all_public_task_clouds(
-        body={"task_ids": ["selected"]},
-    )
-
-    assert released == ["selected"]
-    assert scheduled == [[("selected", "i-selected")]]
-    assert result["requested"] == 1
+    tasks = {task["task_id"]: task for task in api_mod._public_task_snapshot()}
+    assert tasks["t1"]["cloud"]["release_state"] == "queued"
+    assert tasks["t1"]["cloud"]["release_requested_at"] > 0
+    assert "release_requested_at" not in tasks["t2"]["cloud"]
 
 
 def test_batch_release_falls_back_to_per_instance_retry(monkeypatch):
@@ -1050,6 +1041,28 @@ def test_batch_release_falls_back_to_per_instance_retry(monkeypatch):
         ("t2", "i-2", "manual"),
     ]
     api_mod._cloud_release_instances.difference_update({"i-1", "i-2"})
+
+
+def test_release_reconciliation_resumes_queued_and_already_stopped_instances(tmp_path, monkeypatch):
+    tasks = [
+        {"task_id": "queued", "cloud": {"instance_id": "i-queued", "release_state": "queued", "release_requested_at": 1}},
+        {"task_id": "pending", "cloud": {"instance_id": "i-pending", "release_state": "pending", "release_requested_at": 1}},
+        {"task_id": "failed", "cloud": {"instance_id": "i-failed", "release_state": "failed", "release_requested_at": 1}},
+        {"task_id": "untouched", "cloud": {"instance_id": "i-untouched"}},
+    ]
+    prepared, scheduled = [], []
+    tasks_path = tmp_path / "public_tasks.json"
+    save_json_file(str(tasks_path), tasks)
+    monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
+    monkeypatch.setattr(api_mod, "_cloud_release_instances", set())
+    monkeypatch.setattr(api_mod, "_reload_worker_configs", lambda: None)
+    monkeypatch.setattr(api_mod, "_request_public_task_cloud_release", lambda task_id, **kwargs: prepared.append(task_id))
+    monkeypatch.setattr(api_mod, "_schedule_cloud_instances_release_batch", lambda rows, reason: scheduled.extend(rows))
+
+    api_mod._reconcile_cloud_releases_once()
+
+    assert prepared == ["queued"]
+    assert scheduled == [("queued", "i-queued"), ("pending", "i-pending")]
 
 
 def test_batch_release_marks_every_instance_with_one_cloud_call(
@@ -1101,14 +1114,15 @@ def test_batch_release_marks_every_instance_with_one_cloud_call(
     assert not ({"i-1", "i-2"} & api_mod._cloud_release_instances)
 
 
-def test_public_update_reuses_worker_and_replaces_job(tmp_path, monkeypatch):
+@pytest.mark.parametrize("login", [False, True])
+def test_public_update_reuses_worker_and_replaces_job(tmp_path, monkeypatch, login):
     tasks_path = tmp_path / "public_tasks.json"
     save_json_file(str(tasks_path), [{
         "task_id": "utask-1",
         "job_id": "job-old",
         "worker_id": "public-worker-1",
         "account_id": "bili_103",
-        "account_phone": "13800000000",
+        "account_phone": "138*****000" if login else "13800000000",
         "uid": 103,
         "project_id": 1,
         "screen_id": 10,
@@ -1139,6 +1153,7 @@ def test_public_update_reuses_worker_and_replaces_job(tmp_path, monkeypatch):
     }])
     monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
     monkeypatch.setattr(api_mod, "_store", None)
+    monkeypatch.setattr(api_mod, "_public_session", lambda _: {"account_id": "bili_103"})
     monkeypatch.setattr(api_mod, "_public_cookie_header", lambda body, account_id="": "SESSDATA=session-value")
     monkeypatch.setattr(api_mod, "_public_task_buyers_snapshot", lambda account_id, buyer_ids: [
         {"id": 2, "name": "乙", "tel": "13800000000"}
@@ -1171,7 +1186,7 @@ def test_public_update_reuses_worker_and_replaces_job(tmp_path, monkeypatch):
     monkeypatch.setattr(api_mod, "assign_worker", fake_assign)
 
     resp = api_mod.public_update_task({
-        "phone": "13800000000",
+        **({"token": "test-login"} if login else {"phone": "13800000000"}),
         "task_id": "utask-1",
         "screen_id": 11,
         "sku_id": 101,
@@ -1665,7 +1680,7 @@ def test_admin_public_tasks_keeps_success_task_visible(tmp_path, monkeypatch):
     assert task["xianyu_order_id"] == "XY-SUCCESS"
 
 
-def test_admin_public_tasks_returns_more_than_one_hundred_cards(tmp_path, monkeypatch):
+def test_admin_public_tasks_returns_up_to_two_thousand_cards(tmp_path, monkeypatch):
     tasks_path = tmp_path / "public_tasks.json"
     save_json_file(str(tasks_path), [
         {
@@ -1673,7 +1688,7 @@ def test_admin_public_tasks_returns_more_than_one_hundred_cards(tmp_path, monkey
             "status": "pending_review",
             "label": f"申请 {index}",
         }
-        for index in range(150)
+        for index in range(2050)
     ])
     monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
     monkeypatch.setattr(api_mod, "_bus", None)
@@ -1682,9 +1697,9 @@ def test_admin_public_tasks_returns_more_than_one_hundred_cards(tmp_path, monkey
     # 已打开的旧管理端仍会持续发送 limit=100，后端也必须恢复完整卡片。
     resp = api_mod.admin_public_tasks(limit=100)
 
-    assert len(resp["tasks"]) == 150
-    assert resp["tasks"][0]["task_id"] == "utask-0149"
-    assert resp["tasks"][-1]["task_id"] == "utask-0000"
+    assert len(resp["tasks"]) == 2000
+    assert resp["tasks"][0]["task_id"] == "utask-2049"
+    assert resp["tasks"][-1]["task_id"] == "utask-0050"
 
 
 def test_decorate_owners_uses_one_batch_lookup(monkeypatch):

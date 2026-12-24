@@ -8,6 +8,7 @@
   python main.py api              # API 节点（FastAPI + Collector，默认 0.0.0.0:8000）
                                   #   InMemoryBus 单机模式下自动起 WorkerAgent
   python main.py worker           # Worker agent 节点（真正的远端执行节点）
+  python main.py results / logs / stream / cloud  # 独立结果、日志入库、实时查询、云管理服务
   python main.py provisioner      # B站云服务器创建服务（与 API 隔离）
   python main.py cpp-provisioner  # CPP云服务器创建与派发服务
   python main.py status           # 查看号池 + worker 心跳（无副作用）
@@ -181,9 +182,19 @@ def cmd_api():
     host = os.environ.get("API_HOST", "0.0.0.0")
     port = int(os.environ.get("API_PORT", "8000"))
     log.info("API 服务启动: http://%s:%s", host, port)
+    from src.service_roles import claim_roles, split_enabled
+    if split_enabled():
+        if not os.environ.get("REDIS_HOST"):
+            raise RuntimeError("拆分部署需要外部 Redis")
+        start_api(host, port)
+        return
     redis_proc, _ = _auto_redis()
     try:
-        start_api(host, port)
+        if os.name == "posix" and os.environ.get("REDIS_HOST"):
+            with claim_roles("results", "logs", "cloud"):
+                start_api(host, port)
+        else:
+            start_api(host, port)
     finally:
         if redis_proc and redis_proc.poll() is None:
             log.info("关闭自动启动的 Redis (pid=%d)", redis_proc.pid)
@@ -196,6 +207,7 @@ def cmd_api():
 
 def cmd_worker():
     """启动 Worker agent 节点。"""
+    import signal
     from src.worker_agent import WorkerAgent
     from src.bus import get_bus
     worker_id = os.environ.get("WORKER_ID", "worker_local")
@@ -214,9 +226,12 @@ def cmd_worker():
     agent = WorkerAgent(worker_id, bus, max_slots=max_slots, program=program, public_ip=public_ip)
     log.info("Worker agent 启动: %s (max_slots=%d, program=%s, public_ip=%s)",
              worker_id, max_slots, program or "(未设)", public_ip or "(未设)")
+    # systemd 停机时让当前轮结束，在主循环中排空日志，避免信号处理器重入 Redis。
+    previous = signal.signal(signal.SIGTERM, lambda *_: agent.request_shutdown())
     try:
         agent.run()
     finally:
+        signal.signal(signal.SIGTERM, previous)
         bus.close()
 
 
@@ -318,6 +333,9 @@ def main():
 
     if cmd == "status":
         cmd_status()
+    elif cmd in ("results", "logs", "stream", "cloud"):
+        from src.service_roles import run_role
+        run_role(cmd)
     elif cmd == "worker":
         cmd_worker()
     elif cmd == "provisioner":

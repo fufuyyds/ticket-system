@@ -37,6 +37,10 @@
             <span class="ledger-icon" aria-hidden="true">
               <svg v-if="section.key === 'agents'" viewBox="0 0 24 24"><path d="M16 18a4 4 0 0 0-8 0M12 3a4 4 0 1 0 0 8"/><path d="M18 8a3 3 0 0 1 0 6M6 8a3 3 0 0 0 0 6"/></svg>
               <svg v-else-if="section.key === 'xianyu'" viewBox="0 0 24 24"><path d="M7 8.5a5 5 0 0 1 10 0v3.7a4.8 4.8 0 0 1-4.8 4.8h-.4A4.8 4.8 0 0 1 7 12.2V8.5Z"/><path d="M9 21h6M12 17v4"/></svg>
+              <svg v-else-if="section.key === 'broadcast'" viewBox="0 0 24 24"><path d="M3 11 21 3l-7 18-3-7-8-3Zm8 3L21 3"/></svg>
+              <svg v-else-if="section.key === 'shipping'" viewBox="0 0 24 24"><path d="M4 7.5 12 3l8 4.5v9L12 21l-8-4.5zM4 7.5l8 4.5 8-4.5M12 12v9M8 5.3l8 4.5"/></svg>
+              <svg v-else-if="section.key === 'refund'" viewBox="0 0 24 24"><path d="M8 5 4 9l4 4M4 9h10a5 5 0 0 1 0 10h-2"/></svg>
+              <svg v-else-if="section.key === 'reviews'" viewBox="0 0 24 24"><path d="M12 3l2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-2.9-5.6 2.9 1.1-6.2L3 9.6l6.2-.9L12 3z"/></svg>
               <svg v-else-if="section.key === 'servers'" viewBox="0 0 24 24"><rect x="4" y="3" width="16" height="7" rx="2"/><rect x="4" y="14" width="16" height="7" rx="2"/><path d="M8 6.5h.01M8 17.5h.01"/></svg>
               <svg v-else-if="section.key === 'order-gap'" viewBox="0 0 24 24"><path d="M5 4h14v16H5Z"/><path d="M8 8h8M8 12h5M8 16h3"/><path d="m15 15 1.8 1.8L20 13.5"/></svg>
               <svg v-else viewBox="0 0 24 24"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V9a2 2 0 0 0 0 4v3.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5V13a2 2 0 0 0 0-4Z"/><path d="M9 8v8"/></svg>
@@ -202,12 +206,12 @@
           <ManagementSectionHeader eyebrow="Xianyu accounts" title="闲鱼账号">
             <template #actions>
               <mark class="xianyu-directory-summary">
-                <strong>{{ visibleXianyuAccounts.filter(item => item.session.connected).length }}</strong>
+                <strong>{{ visibleXianyuAccounts.filter(item => xianyuSessionState(item.session) === 'valid').length }}</strong>
                 <span>/ {{ visibleXianyuAccounts.length }} 已连接</span>
               </mark>
             </template>
           </ManagementSectionHeader>
-          <p class="management-section-note">扫码登录后，收益中心可按成功订单上的闲鱼订单号核对实付金额。</p>
+          <p class="management-section-note" role="status">{{ xianyuVerifying ? '正在验证闲鱼登录状态…' : '扫码登录并验证有效后，可自动核对收益订单。失效账号请重新扫码。' }}</p>
 
           <div class="xianyu-directory">
             <article v-for="item in visibleXianyuAccounts" :key="item.user.id" class="xianyu-account">
@@ -217,27 +221,35 @@
               <div class="xianyu-account-copy">
                 <div class="xianyu-account-title">
                   <strong>{{ item.user.username }}</strong>
-                  <span>{{ item.session.connected ? (item.session.account_name || '闲鱼账号') : '未绑定闲鱼账号' }}</span>
+                  <span>{{ hasXianyuSession(item.session) ? (item.session.account_name || '闲鱼账号') : '未绑定闲鱼账号' }}</span>
                 </div>
                 <p>{{ roleText(item.user) }}<template v-if="item.user.parent_admin_name"> · 直属 {{ item.user.parent_admin_name }}</template></p>
               </div>
               <div class="xianyu-account-state">
-                <mark class="xianyu-status" :class="{ connected: item.session.connected }">{{ item.session.connected ? '已连接' : '未登录' }}</mark>
-                <small>{{ item.session.connected ? `最近验证：${formatTime(item.session.verified_at)}` : '尚未保存闲鱼登录状态' }}</small>
+                <mark class="xianyu-status" :class="xianyuSessionState(item.session)" :title="item.session.verification_error || ''">{{ xianyuSessionLabel(item.session) }}</mark>
+                <small>{{ xianyuSessionDetail(item.session) }}</small>
               </div>
               <div v-if="canManageOwnXianyu(item.user)" class="xianyu-actions">
-                <button class="btn primary" type="button" :disabled="xianyuLoading" @click="startXianyuQr($event.currentTarget)">{{ xianyuLoading ? '生成中...' : (item.session.connected ? '重新扫码' : '扫码登录') }}</button>
-                <button v-if="item.session.connected" class="btn xianyu-remove" type="button" :disabled="xianyuLoading" @click="removeXianyuSession">移除登录</button>
+                <button class="btn primary" type="button" :disabled="xianyuLoading" @click="startXianyuQr($event.currentTarget)">{{ xianyuLoading ? '生成中...' : (hasXianyuSession(item.session) ? '重新扫码' : '扫码登录') }}</button>
+                <button v-if="hasXianyuSession(item.session)" class="btn xianyu-remove" type="button" :disabled="xianyuLoading" @click="removeXianyuSession">移除登录</button>
               </div>
             </article>
           </div>
           <p v-if="xianyuMessage" class="management-message xianyu-message" :class="{ error: xianyuMessageType === 'error' }" role="status">{{ xianyuMessage }}</p>
         </article>
 
+        <XianyuBroadcast v-if="managementSection === 'broadcast'" :key="auth.state.user?.id" ref="broadcastPanel" />
+        <XianyuShipping v-if="managementSection === 'shipping'" :key="`${auth.state.user?.id}:${business}`"
+          :business="business" ref="shippingPanel" />
+        <XianyuRefund v-if="managementSection === 'refund'" :key="`${auth.state.user?.id}:${business}`"
+          :business="business" ref="refundPanel" />
+        <XianyuReviews v-if="managementSection === 'reviews'" :key="auth.state.user?.id" ref="reviewsPanel" />
         <CloudServerSettings v-if="managementCanEdit && managementSection === 'servers'" ref="cloudSettingsPanel" />
 
         <XianyuOrderGap
           v-show="managementSection === 'order-gap'"
+          :active="managementSection === 'order-gap'"
+          :key="`${auth.state.user?.id}:${auth.perspective.value}`"
           :users="perspectiveUsers"
           :business="business"
         />
@@ -394,6 +406,7 @@
 <script setup>
 import PageHeader from './PageHeader.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, reactive, ref, watch } from 'vue'
+import { hasXianyuSession, xianyuSessionState, xianyuSessionLabel } from '../xianyuSession.js'
 import CloudServerSettings from './CloudServerSettings.vue'
 import ManagementSectionHeader from './ManagementSectionHeader.vue'
 import { api } from '../api'
@@ -407,6 +420,10 @@ import { selectManagementUser, sortManagementUsers } from '../managementUserSele
 import { confirmAction } from '../uiDialog.js'
 import { useSchedulerStore } from '../stores/scheduler'
 import UiSelect from './UiSelect.vue'
+import XianyuBroadcast from './XianyuBroadcast.vue'
+import XianyuShipping from './XianyuShipping.vue'
+import XianyuRefund from './XianyuRefund.vue'
+import XianyuReviews from './XianyuReviews.vue'
 import XianyuOrderGap from './XianyuOrderGap.vue'
 import { drawerSideFromTrigger, pointerIsOutsideDrawer } from '../drawerInteraction.js'
 
@@ -458,6 +475,9 @@ const renameDraft = ref('')
 const xianyuSession = ref(store.revenueSession || { connected: false, account_name: '', verified_at: 0 })
 const xianyuSessions = ref(Array.isArray(store.managementXianyuSessions) ? [...store.managementXianyuSessions] : [])
 const xianyuLoading = ref(false)
+const xianyuVerifying = ref(false)
+let xianyuVerifyPromise = null
+let managementActive = true
 const xianyuMessage = ref('')
 const xianyuMessageType = ref('info')
 const xianyuQr = ref(null)
@@ -467,6 +487,10 @@ let xianyuPollTimer = null
 let messageTimer = null
 let managementRefreshPromise = null
 const managementSection = ref('agents')
+const broadcastPanel = ref(null)
+const shippingPanel = ref(null)
+const refundPanel = ref(null)
+const reviewsPanel = ref(null)
 const cloudSettingsPanel = ref(null)
 
 const refreshPending = computed(() => (
@@ -485,10 +509,14 @@ const perspectiveUsers = computed(() => filterManagementUsersByPerspective(
 ))
 const managementSections = computed(() => [
   { key: 'agents', label: '代理账号', note: `${perspectiveUsers.value.length} 个可见账号` },
-  { key: 'xianyu', label: '闲鱼账号', note: `${visibleXianyuAccounts.value.filter(item => item.session.connected).length} 个已连接` },
+  { key: 'xianyu', label: '闲鱼账号', note: `${visibleXianyuAccounts.value.filter(item => xianyuSessionState(item.session) === 'valid').length} 个已连接` },
   { key: 'order-gap', label: '上号详情', note: '核对控制台缺失订单' },
   { key: 'catalog', label: '公开票务', note: `${catalogTickets.value.length} 个票务` },
-  ...(managementCanEdit.value ? [{ key: 'servers', label: '服务器配置', note: '阿里云账号与审批创建配置' }] : []),
+  ...(managementCanEdit.value ? [{ key: 'servers', label: '服务器配置', note: '账号与实例规格' }] : []),
+  { key: 'broadcast', label: '群发消息', note: '按规格通知买家' },
+  { key: 'shipping', label: '一键发货', note: '核对订单后发货' },
+  { key: 'refund', label: '一键退款', note: '未抢到票的订单' },
+  { key: 'reviews', label: '一键评价', note: '评价已收货订单' },
 ])
 watch(managementCanEdit, editable => {
   if (!editable && managementSection.value === 'servers') managementSection.value = 'agents'
@@ -823,7 +851,12 @@ async function runManagementRefresh({ force = true, silent = false } = {}) {
       if (!sameSelection || !preserveCodeDraft) codeDraft.value = selectedUser.value.authorization_code || ''
       if (!sameSelection || !preserveRoleDraft) roleDraft.value = roleValueFor(selectedUser.value)
     }
+    if (!silent && managementSection.value === 'broadcast') await broadcastPanel.value?.reload()
+    if (!silent && managementSection.value === 'shipping') await shippingPanel.value?.reload()
+    if (!silent && managementSection.value === 'refund') await refundPanel.value?.reload()
+    if (!silent && managementSection.value === 'reviews') await reviewsPanel.value?.reload()
     if (managementSection.value === 'servers') await cloudSettingsPanel.value?.reload()
+    if (managementSection.value === 'xianyu') await verifyXianyuSessions(force)
     setMessage('')
   } catch (error) {
     setMessage(error.message || String(error), 'error')
@@ -858,6 +891,44 @@ async function loadXianyuSessions() {
   }
 }
 
+function xianyuSessionDetail(session) {
+  const state = xianyuSessionState(session)
+  if (state === 'missing') return '尚未保存闲鱼登录状态'
+  if (state === 'expired') return '登录已失效，请重新扫码'
+  if (state === 'pending') return session.verification_error || '已保存凭据，等待验证'
+  return `最近验证：${formatTime(session.verified_at)}`
+}
+
+function verifyXianyuSessions(force = false) {
+  if (xianyuVerifyPromise) return xianyuVerifyPromise
+  xianyuVerifying.value = true
+  const scope = store.dataSync
+  xianyuVerifyPromise = api.xianyuSessionsVerify(force).then(result => {
+    if (store.dataSync !== scope) return
+    store.managementXianyuSessions = Array.isArray(result.sessions) ? result.sessions : []
+    store.revenueSession = result.session || store.revenueSession
+    hydrateManagementCache({ silent: true })
+    store.persistBusinessSnapshot()
+  }).catch(error => {
+    xianyuMessage.value = error.message || '登录状态验证失败，请稍后重试'
+    xianyuMessageType.value = 'error'
+  }).finally(() => {
+    xianyuVerifying.value = false
+    xianyuVerifyPromise = null
+  })
+  return xianyuVerifyPromise
+}
+
+watch(managementSection, section => {
+  if (section === 'xianyu') void verifyXianyuSessions()
+})
+
+watch(() => store.managementXianyuSessions, sessions => {
+  if (!managementActive || managementSection.value !== 'xianyu') return
+  if (sessions.some(session => hasXianyuSession(session) && xianyuSessionState(session) !== 'valid'
+    && Date.now() / 1000 - Number(session.verification_checked_at || 0) >= 60)) void verifyXianyuSessions()
+})
+
 function clearXianyuPoll() {
   if (xianyuPollTimer) clearTimeout(xianyuPollTimer)
   xianyuPollTimer = null
@@ -888,9 +959,16 @@ async function pollXianyuQr() {
       xianyuSession.value = result.session || await api.xianyuSession()
       await loadXianyuSessions()
       store.revenueSession = xianyuSession.value
+      const ownerId = String(auth.state.user?.id || '')
+      store.revenuePrices = store.revenuePrices.map(price => price.error
+        && (!price.owner_admin_id || String(price.owner_admin_id) === ownerId)
+        ? { ...price, query_checked_at: 0 } : price)
       store.revenueUpdatedAt = 0
+      store.invalidateNavigationParts(['revenue'])
       store.persistBusinessSnapshot()
-      xianyuMessage.value = `已登录闲鱼账号 ${xianyuSession.value.account_name || ''}`.trim()
+      xianyuMessage.value = xianyuSessionState(xianyuSession.value) === 'valid'
+        ? `已登录闲鱼账号 ${xianyuSession.value.account_name || ''}`.trim()
+        : '扫码已完成，等待平台验证登录状态'
       xianyuMessageType.value = 'info'
       clearXianyuPoll()
       setTimeout(() => {
@@ -960,6 +1038,7 @@ async function removeXianyuSession() {
     await loadXianyuSessions()
     store.revenueSession = xianyuSession.value
     store.revenueUpdatedAt = 0
+    store.invalidateNavigationParts(['revenue'])
     store.persistBusinessSnapshot()
     xianyuMessage.value = '已移除当前代理的闲鱼登录状态'
     xianyuMessageType.value = 'info'
@@ -1165,15 +1244,19 @@ onMounted(async () => {
 
 })
 onActivated(() => {
+  managementActive = true
+  if (managementSection.value === 'xianyu') void verifyXianyuSessions()
   document.addEventListener('keydown', onManagementKeydown)
   document.addEventListener('pointerdown', onManagementPointerdown, true)
 })
 onDeactivated(() => {
+  managementActive = false
   document.removeEventListener('keydown', onManagementKeydown)
   document.removeEventListener('pointerdown', onManagementPointerdown, true)
   clearXianyuPoll()
 })
 onBeforeUnmount(() => {
+  managementActive = false
   document.removeEventListener('keydown', onManagementKeydown)
   document.removeEventListener('pointerdown', onManagementPointerdown, true)
   clearXianyuPoll()
@@ -1187,16 +1270,6 @@ onBeforeUnmount(() => {
 .summary-card strong { color: var(--blue); font-size: 29px; line-height: 1.15; }
 .summary-card.violet strong { color: var(--violet); }
 .summary-card.teal strong { color: var(--teal); }
-.management-card { padding: 20px; }
-.management-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 20px;
-  margin-bottom: 14px;
-}
-.management-head h2 { font-size: 20px; }
-.management-head p { margin-top: 3px; color: var(--muted); font-size: 13px; }
 .admin-search {
   width: min(300px, 100%);
   min-height: 40px;
@@ -1267,7 +1340,8 @@ onBeforeUnmount(() => {
   font-size: 11px;
   font-weight: 800;
 }
-.xianyu-status.connected { color: var(--teal); background: rgba(15,159,154,.1); }
+.xianyu-status.valid { color: var(--teal); background: rgba(15,159,154,.1); }
+.xianyu-status.expired { color: var(--danger); background: rgba(169,70,117,.1); }
 .xianyu-account {
   display: grid;
   grid-template-columns: 52px minmax(0, 1fr) auto;
@@ -1534,7 +1608,6 @@ onBeforeUnmount(() => {
 .catalog-empty b { display: block; margin-bottom: 3px; color: var(--ink); font-size: 14px; }
 .catalog-empty p { color: var(--muted); }
 @media (max-width: 760px) {
-  .management-head { align-items: stretch; flex-direction: column; }
   .admin-search { width: 100%; }
   .xianyu-account { grid-template-columns: 44px minmax(0, 1fr); }
   .xianyu-logo { width: 44px; height: 44px; }
@@ -1756,16 +1829,6 @@ onBeforeUnmount(() => {
 }
 
 
-.management-head .eyebrow {
-  margin: 0 0 5px;
-  color: var(--blue);
-  font-size: 12px;
-  font-weight: 800;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-}
-
-
 
 
 
@@ -1931,7 +1994,6 @@ onBeforeUnmount(() => {
 .summary-card small { font-size: 12px; line-height: 1.45; }
 .summary-card strong { font-size: 28px; line-height: 1.1; letter-spacing: -.025em; }
 
-.management-card,
 .xianyu-card,
 .ticket-catalog-card {
   min-width: 0;
@@ -1940,16 +2002,6 @@ onBeforeUnmount(() => {
   border-color: rgba(36, 87, 214, .1);
   box-shadow: 0 12px 32px rgba(33, 68, 135, .06);
 }
-
-.management-head {
-  min-height: 88px;
-  margin: 0;
-  padding: 18px 20px;
-  border-bottom: 1px solid var(--line-soft);
-}
-.management-head > div { min-width: 0; }
-.management-head h2 { margin: 0; font-size: 18px; line-height: 1.35; }
-.management-head p { margin: 5px 0 0; font-size: 13px; line-height: 1.55; }
 .admin-search { flex: 0 1 300px; min-width: 210px; }
 .admin-search input { min-width: 0; font-size: 12px; }
 
@@ -2068,7 +2120,6 @@ onBeforeUnmount(() => {
   .ledger-copy small { white-space: normal; }
   .summary-card { min-height: 100px; padding: 14px; }
   .summary-card strong { font-size: 24px; }
-  .management-head { min-height: auto; align-items: stretch; flex-direction: column; gap: 13px; padding: 16px; }
   .admin-search { width: 100%; min-width: 0; flex-basis: auto; }
   .xianyu-directory-summary { align-self: flex-start; }
   .xianyu-directory { padding: 0; }

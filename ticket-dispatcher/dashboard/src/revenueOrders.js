@@ -13,14 +13,20 @@ function text(value) {
   return String(value ?? '').trim()
 }
 
-function groupRevenueOrders(successOrders) {
+function groupRevenueOrders(successOrders, byOwner = false) {
   const groups = new Map()
+  const quantities = new Map()
   for (const order of successOrders) {
     const xianyuOrderId = text(order.xianyu_order_id)
     const orderId = text(order.order_id)
     const key = xianyuOrderId || `missing:${orderId || text(order.job_id)}`
-    if (!groups.has(key)) {
-      groups.set(key, {
+    const owner = order.owner || {
+      id: String(order.owner_admin_id ?? ''),
+      name: text(order.owner_admin_name) || `代理 #${order.owner_admin_id}`,
+    }
+    const groupKey = byOwner ? JSON.stringify([owner.id, key]) : key
+    if (!groups.has(groupKey)) {
+      groups.set(groupKey, {
         key,
         xianyu_order_id: xianyuOrderId,
         campaign_titles: [],
@@ -30,15 +36,12 @@ function groupRevenueOrders(successOrders) {
         latest_at: 0,
         price: null,
       })
+      quantities.set(groupKey, new Map())
     }
-    const row = groups.get(key)
+    const row = groups.get(groupKey)
     const campaignTitle = text(order.campaign_title)
     if (campaignTitle && !row.campaign_titles.includes(campaignTitle)) {
       row.campaign_titles.push(campaignTitle)
-    }
-    const owner = order.owner || {
-      id: String(order.owner_admin_id ?? ''),
-      name: text(order.owner_admin_name) || `代理 #${order.owner_admin_id}`,
     }
     if (!row.owners.some(item => String(item.id) === String(owner.id))) {
       row.owners.push({ id: String(owner.id), name: text(owner.name) })
@@ -46,7 +49,16 @@ function groupRevenueOrders(successOrders) {
     if (orderId && !row.bilibili_order_ids.includes(orderId)) {
       row.bilibili_order_ids.push(orderId)
     }
-    row.ticket_count += Math.max(1, Math.trunc(number(order.ticket_count)))
+    const ticketKey = orderId || `job:${text(order.job_id)}`
+    const tickets = quantities.get(groupKey)
+    if (!orderId && order.cpp_success_confirmed === true && !tickets.has(ticketKey)) {
+      row.cpp_successes_without_order_id = (row.cpp_successes_without_order_id || 0) + 1
+    }
+    const secured = new Set(Array.isArray(order.buyers_secured) ? order.buyers_secured.filter(Boolean).map(String) : []).size
+    const quantity = secured || Math.max(1, Math.trunc(number(order.ticket_count)))
+    const previous = tickets.get(ticketKey) || 0
+    tickets.set(ticketKey, Math.max(previous, quantity))
+    row.ticket_count += Math.max(0, quantity - previous)
     row.latest_at = Math.max(
       row.latest_at,
       number(order.order_created_at),
@@ -59,17 +71,19 @@ function groupRevenueOrders(successOrders) {
 export function buildRevenueCampaigns(attemptRows, applicationRows) {
   const merged = mergeAuditApplicationRows(attemptRows, applicationRows)
   return buildAuditCampaigns(merged).map(campaign => {
-    const revenueRows = orders => groupRevenueOrders(orders.map(order => ({
+    const revenueRows = (orders, byOwner = false) => groupRevenueOrders(orders.map(order => ({
       ...order,
       campaign_title: campaign.title,
-    })))
+    })), byOwner)
     return {
       ...campaign,
       revenue_rows: revenueRows(campaign.orders),
+      revenue_owner_rows: revenueRows(campaign.orders, true),
       revenue_batches: buildAuditSaleWindowViews(campaign).map(window => ({
         key: `${campaign.key}:sale:${window.deadline}`,
         deadline: window.deadline,
         revenue_rows: revenueRows(window.orders),
+        revenue_owner_rows: revenueRows(window.orders, true),
       })),
     }
   })
@@ -79,9 +93,11 @@ export function attachRevenueCampaignPrices(campaigns, prices) {
   return (Array.isArray(campaigns) ? campaigns : []).map(campaign => ({
     ...campaign,
     revenue_rows: attachRevenuePrices(campaign.revenue_rows, prices),
+    revenue_owner_rows: attachRevenuePrices(campaign.revenue_owner_rows, prices),
     revenue_batches: (campaign.revenue_batches || []).map(batch => ({
       ...batch,
       revenue_rows: attachRevenuePrices(batch.revenue_rows, prices),
+      revenue_owner_rows: attachRevenuePrices(batch.revenue_owner_rows, prices),
     })),
   }))
 }
@@ -100,6 +116,7 @@ export function attachRevenuePrices(rows, prices) {
 
 export function revenuePriceState(row) {
   if (!row?.xianyu_order_id) return 'missing'
+  if (row?.price?.error_code === 'invalid_order_id') return 'error'
   if (Number.isFinite(Number(row?.price?.amount_cents))) return row.price?.stale ? 'stale' : 'priced'
   if (row?.price?.error) return 'error'
   return 'pending'
@@ -137,6 +154,7 @@ function normalizedOrderStatus(value) {
 }
 
 export function revenueOrderStatus(row) {
+  if (row?.price?.error_code === 'invalid_order_id') return { key: 'query-error', label: '订单号有误' }
   const priceState = revenuePriceState(row)
   if (priceState === 'missing') return { key: 'missing', label: '缺少订单号' }
   if (priceState === 'error') return { key: 'query-error', label: '查询失败' }
@@ -150,14 +168,14 @@ export function revenueOrderStatus(row) {
 
 export function revenueSummary(rows) {
   const source = Array.isArray(rows) ? rows : []
-  const priced = source.filter(row => Number.isFinite(Number(row?.price?.amount_cents)))
+  const priced = source.filter(row => row?.price?.error_code !== 'invalid_order_id' && Number.isFinite(Number(row?.price?.amount_cents)))
   const states = source.map(row => revenuePriceState(row))
   const verifiedOrders = states.filter(state => state === 'priced').length
   const staleOrders = states.filter(state => state === 'stale').length
   const unpricedOrders = states.filter(state => !['priced', 'stale'].includes(state)).length
   return {
     revenue_cents: priced.reduce((sum, row) => sum + Number(row.price.amount_cents), 0),
-    successful_orders: source.reduce((sum, row) => sum + row.bilibili_order_ids.length, 0),
+    successful_orders: source.reduce((sum, row) => sum + row.bilibili_order_ids.length + (row.cpp_successes_without_order_id || 0), 0),
     xianyu_orders: source.filter(row => row.xianyu_order_id).length,
     priced_orders: priced.length,
     verified_orders: verifiedOrders,

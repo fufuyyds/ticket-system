@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import hashlib
 import hmac
 import html
+from http.cookiejar import Cookie
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import weakref
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
@@ -38,6 +40,8 @@ from ..api import (
     _can_manage_owner,
     _audit_snapshot_for_user,
     _owner_query_filter,
+    _read_scope_key,
+    _revenue_success_rows_for_user,
     _qr_data_url,
     _record_admin_operation,
     _request_admin,
@@ -47,6 +51,8 @@ from ..api import (
 )
 from ..config import load_accounts
 from ..paths import XIANYU_DB_PATH, XIANYU_SECRET_PATH
+from ..revenue_snapshot import RevenueSnapshotHistory
+from .xianyu_renewal import renew_web_session as _renew_login_cookies
 
 
 log = logging.getLogger("platform.xianyu")
@@ -74,6 +80,13 @@ _UA = (
 )
 _QR_TTL_SECONDS = 300
 _PRICE_CACHE_SECONDS = 300
+_QUERY_RETRY_SECONDS = 60
+_SESSION_CHECK_SECONDS = 300
+_SESSION_RENEW_SECONDS = 3600
+_SESSION_RENEW_RETRY_SECONDS = 300
+_SESSION_MAINTENANCE_TICK_SECONDS = 60
+_SESSION_BACKGROUND_CHECK_SECONDS = 180
+_SESSION_BACKGROUND_RETRY_SECONDS = 300
 _MAX_PRICE_ORDER_IDS = 100
 _PRICE_QUERY_CONCURRENCY = 2
 _SESSION_EXPIRY_CONFIRMATIONS = 2
@@ -105,8 +118,15 @@ class XianyuUpstreamError(RuntimeError):
     """闲鱼上游返回了无法用于业务展示的响应。"""
 
 
+class XianyuMerchantSystemError(XianyuUpstreamError):
+    """闲鱼卖家订单接口明确返回 COMMON_SYSTEM_ERROR。"""
+
+
 class XianyuSessionExpired(XianyuUpstreamError):
     """闲鱼登录态已经失效。"""
+
+class XianyuOrderMismatch(XianyuUpstreamError):
+    """订单详情明确拒绝或返回了不匹配的订单。"""
 
 
 def _b64url(value: bytes) -> str:
@@ -151,6 +171,18 @@ def _load_or_create_secret(path: str) -> bytes:
 
 class XianyuRepository:
     """持久化加密登录态和不含个人信息的订单金额缓存。"""
+
+    def delete_activity_orders(self, order_ids: list[str]) -> dict:
+        """只清理已确认不被其他活动引用的本站缓存、人工上报和凭证。"""
+        counts = {}
+        with self._lock, self._connect() as db:
+            for table in ("xianyu_order_prices", "xianyu_actual_revenue_reports", "xianyu_actual_revenue_removals"):
+                counts[table] = 0
+                for order_id in sorted(set(order_ids)):
+                    counts[table] += db.execute(f"DELETE FROM {table} WHERE order_id=?", (order_id,)).rowcount
+            for order_id in set(order_ids):
+                db.execute("DELETE FROM xianyu_order_query_status WHERE order_id=?", (order_id,))
+        return counts
 
     def __init__(
         self,
@@ -197,12 +229,74 @@ class XianyuRepository:
                     expiry_failure_count INTEGER NOT NULL DEFAULT 0,
                     expiry_failure_last_at INTEGER NOT NULL DEFAULT 0
                 );
+                CREATE TABLE IF NOT EXISTS xianyu_broadcasts (
+                    id TEXT PRIMARY KEY, owner INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+                    created INTEGER NOT NULL, updated INTEGER NOT NULL, state TEXT NOT NULL,
+                    title TEXT NOT NULL, spec TEXT NOT NULL, total INTEGER NOT NULL,
+                    sent INTEGER NOT NULL DEFAULT 0, note TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_broadcast_owner ON xianyu_broadcasts(owner, created DESC);
+                CREATE TABLE IF NOT EXISTS xianyu_shipping_receipts (
+                    seller TEXT NOT NULL, order_id TEXT NOT NULL, owner INTEGER NOT NULL,
+                    state TEXT NOT NULL, updated INTEGER NOT NULL, notice_state TEXT NOT NULL DEFAULT '',
+                    notice_ciphertext TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (seller, order_id)
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_refund_receipts (
+                    seller TEXT NOT NULL, order_id TEXT NOT NULL, owner INTEGER NOT NULL,
+                    state TEXT NOT NULL, updated INTEGER NOT NULL, notice_state TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (seller, order_id)
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_review_receipts (
+                    seller TEXT NOT NULL, order_id TEXT NOT NULL,
+                    state TEXT NOT NULL, updated INTEGER NOT NULL,
+                    PRIMARY KEY (seller, order_id)
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_application_order_links (
+                    order_id TEXT PRIMARY KEY, primary_order_id TEXT NOT NULL,
+                    owner_admin_id INTEGER NOT NULL, business TEXT NOT NULL, task_id TEXT NOT NULL,
+                    quantity INTEGER NOT NULL, primary_quantity INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL, created_by INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_xianyu_application_order_task
+                    ON xianyu_application_order_links(business, task_id);
+                CREATE TABLE IF NOT EXISTS xianyu_sent_texts (
+                    job_id TEXT NOT NULL, recipient TEXT NOT NULL, sent_at INTEGER NOT NULL,
+                    ciphertext TEXT NOT NULL, PRIMARY KEY(recipient, job_id)
+                );
                 CREATE TABLE IF NOT EXISTS xianyu_order_prices (
                     order_id TEXT PRIMARY KEY,
                     amount_cents INTEGER NOT NULL,
                     item_title TEXT NOT NULL DEFAULT '',
                     status_text TEXT NOT NULL DEFAULT '',
                     queried_at INTEGER NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_revenue_order_evidence (
+                    owner_admin_id INTEGER NOT NULL,
+                    order_id TEXT NOT NULL,
+                    purchase_quantity INTEGER,
+                    issue TEXT NOT NULL DEFAULT '',
+                    item_title TEXT NOT NULL DEFAULT '',
+                    checked_at INTEGER NOT NULL,
+                    PRIMARY KEY(owner_admin_id, order_id)
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_revenue_order_reviews (
+                    business TEXT NOT NULL,
+                    campaign_key TEXT NOT NULL,
+                    owner_admin_id INTEGER NOT NULL,
+                    row_key TEXT NOT NULL,
+                    fingerprint TEXT NOT NULL,
+                    reviewed_by INTEGER NOT NULL,
+                    reviewed_at INTEGER NOT NULL,
+                    PRIMARY KEY(business, campaign_key, owner_admin_id, row_key)
+                );
+                CREATE TABLE IF NOT EXISTS xianyu_order_query_status (
+                    order_id TEXT PRIMARY KEY,
+                    owner_admin_id INTEGER NOT NULL,
+                    error TEXT NOT NULL,
+                    checked_at INTEGER NOT NULL,
+                    session_updated_at INTEGER NOT NULL DEFAULT 0,
+                    session_revision TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS xianyu_actual_revenue_reports (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -244,6 +338,28 @@ class XianyuRepository:
                     "ALTER TABLE xianyu_admin_sessions ADD COLUMN "
                     "expiry_failure_last_at INTEGER NOT NULL DEFAULT 0"
                 )
+            for name, definition in (
+                ("verification_state", "TEXT NOT NULL DEFAULT 'pending'"),
+                ("verification_checked_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("verification_error", "TEXT NOT NULL DEFAULT ''"),
+                ("session_revision", "TEXT NOT NULL DEFAULT ''"),
+                ("renewal_attempted_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("renewal_succeeded_at", "INTEGER NOT NULL DEFAULT 0"),
+                ("renewal_failure_count", "INTEGER NOT NULL DEFAULT 0"),
+                ("renewal_next_at", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if name not in session_columns:
+                    db.execute(f"ALTER TABLE xianyu_admin_sessions ADD COLUMN {name} {definition}")
+            query_columns = {row["name"] for row in db.execute("PRAGMA table_info(xianyu_order_query_status)")}
+            if "session_revision" not in query_columns:
+                db.execute("ALTER TABLE xianyu_order_query_status ADD COLUMN session_revision TEXT NOT NULL DEFAULT ''")
+            shipping_columns = {row["name"] for row in db.execute("PRAGMA table_info(xianyu_shipping_receipts)")}
+            for name in ("notice_state", "notice_ciphertext"):
+                if name not in shipping_columns:
+                    db.execute(f"ALTER TABLE xianyu_shipping_receipts ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
+            refund_columns = {row["name"] for row in db.execute("PRAGMA table_info(xianyu_refund_receipts)")}
+            if "notice_state" not in refund_columns:
+                db.execute("ALTER TABLE xianyu_refund_receipts ADD COLUMN notice_state TEXT NOT NULL DEFAULT ''")
 
     def _encryption_key(self) -> bytes:
         return hmac.new(
@@ -293,16 +409,16 @@ class XianyuRepository:
         ) as exc:
             raise XianyuSessionExpired("闲鱼登录态密文无法读取，请重新扫码登录") from exc
 
-    def _encrypt_evidence(self, content: bytes) -> str:
+    def _encrypt_blob(self, content: bytes, purpose: bytes) -> str:
         nonce = secrets.token_bytes(12)
         cipher = AES.new(self._encryption_key(), AES.MODE_GCM, nonce=nonce)
-        cipher.update(b"xianyu-revenue-evidence|1")
+        cipher.update(purpose)
         ciphertext, tag = cipher.encrypt_and_digest(content)
         return ".".join(
             ("v1", _b64url(nonce), _b64url(ciphertext), _b64url(tag))
         )
 
-    def _decrypt_evidence(self, encoded: str) -> bytes:
+    def _decrypt_blob(self, encoded: str, purpose: bytes) -> bytes:
         try:
             version, nonce, ciphertext, tag = str(encoded).split(".")
             if version != "v1":
@@ -312,12 +428,21 @@ class XianyuRepository:
                 AES.MODE_GCM,
                 nonce=_b64url_decode(nonce),
             )
-            cipher.update(b"xianyu-revenue-evidence|1")
+            cipher.update(purpose)
             return cipher.decrypt_and_verify(
                 _b64url_decode(ciphertext),
                 _b64url_decode(tag),
             )
         except (ValueError, binascii.Error) as exc:
+            raise XianyuUpstreamError("加密数据无法读取") from exc
+
+    def _encrypt_evidence(self, content: bytes) -> str:
+        return self._encrypt_blob(content, b"xianyu-revenue-evidence|1")
+
+    def _decrypt_evidence(self, encoded: str) -> bytes:
+        try:
+            return self._decrypt_blob(encoded, b"xianyu-revenue-evidence|1")
+        except XianyuUpstreamError as exc:
             raise XianyuUpstreamError("实际金额凭证无法读取") from exc
 
     def save_session(
@@ -326,54 +451,165 @@ class XianyuRepository:
         account_id: str,
         cookies: list[dict],
         owner_admin_id: int = 0,
+        *,
+        verified: bool = True,
+        expected_cookies: list[dict] | None = None,
     ) -> dict:
         now = int(time.time())
         ciphertext = self._encrypt_cookies(cookies)
         with self._lock, self._connect() as db:
+            if expected_cookies is not None and not self._same_session(db, owner_admin_id, expected_cookies):
+                return self.status(owner_admin_id)
+            revision = secrets.token_hex(12)
+            if expected_cookies is not None:
+                revision = str(db.execute("SELECT session_revision FROM xianyu_admin_sessions WHERE owner_admin_id=?", (int(owner_admin_id),)).fetchone()[0])
             db.execute(
                 """
                 INSERT INTO xianyu_admin_sessions
                     (owner_admin_id, account_name, account_id, cookies_ciphertext,
-                     updated_at, verified_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                     updated_at, verified_at, verification_state, verification_checked_at, session_revision)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(owner_admin_id) DO UPDATE SET
                     account_name=excluded.account_name,
                     account_id=excluded.account_id,
                     cookies_ciphertext=excluded.cookies_ciphertext,
                     updated_at=excluded.updated_at,
                     verified_at=excluded.verified_at,
+                    verification_state=excluded.verification_state,
+                    verification_checked_at=excluded.verification_checked_at,
+                    verification_error='',
+                    session_revision=excluded.session_revision,
                     expiry_failure_count=0,
                     expiry_failure_last_at=0
                 """,
                 (
                     int(owner_admin_id), str(account_name), str(account_id),
-                    ciphertext, now, now,
+                    ciphertext, now, now if verified else 0,
+                    "valid" if verified else "pending", now, revision,
                 ),
             )
+            if expected_cookies is None:
+                # 新扫码获得独立的续期计划，日常查询验证不能推迟后台续期。
+                db.execute(
+                    "UPDATE xianyu_admin_sessions SET renewal_attempted_at=0, "
+                    "renewal_succeeded_at=0, renewal_failure_count=0, renewal_next_at=? "
+                    "WHERE owner_admin_id=?", (now + _SESSION_RENEW_SECONDS, int(owner_admin_id)),
+                )
         return self.status(owner_admin_id)
+
+    def claim_session_renewal(self, owner_admin_id: int, cookies: list[dict], *, recovery: bool = False) -> bool:
+        """短租约合并多标签页和后台任务的续期请求；重启后仍遵守冷却时间。"""
+        now = int(time.time())
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._same_session(db, owner_admin_id, cookies):
+                return False
+            due = "(renewal_attempted_at=0 OR renewal_attempted_at<=?)" if recovery else "renewal_next_at<=?"
+            threshold = now - _SESSION_RENEW_RETRY_SECONDS if recovery else now
+            return bool(db.execute(
+                f"UPDATE xianyu_admin_sessions SET renewal_attempted_at=?, renewal_next_at=? "
+                f"WHERE owner_admin_id=? AND {due}",
+                (now, now + _SESSION_RENEW_RETRY_SECONDS, int(owner_admin_id), threshold),
+            ).rowcount)
+
+    def finish_session_renewal(self, owner_admin_id: int, cookies: list[dict], *, success: bool) -> None:
+        now = int(time.time())
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._same_session(db, owner_admin_id, cookies):
+                return
+            count = int(db.execute(
+                "SELECT renewal_failure_count FROM xianyu_admin_sessions WHERE owner_admin_id=?",
+                (int(owner_admin_id),),
+            ).fetchone()[0])
+            failures = 0 if success else count + 1
+            delay = _SESSION_RENEW_SECONDS if success else min(
+                _SESSION_RENEW_SECONDS, _SESSION_RENEW_RETRY_SECONDS * 2 ** min(count, 4),
+            )
+            db.execute(
+                "UPDATE xianyu_admin_sessions SET renewal_succeeded_at=CASE WHEN ? THEN ? "
+                "ELSE renewal_succeeded_at END, renewal_failure_count=?, renewal_next_at=? WHERE owner_admin_id=?",
+                (success, now, failures, now + delay, int(owner_admin_id)),
+            )
+
+    def sessions_due_for_renewal(self) -> list[int]:
+        with self._lock, self._connect() as db:
+            return [int(row[0]) for row in db.execute(
+                "SELECT owner_admin_id FROM xianyu_admin_sessions WHERE renewal_next_at<=? ORDER BY owner_admin_id",
+                (int(time.time()),),
+            )]
+
+    def sessions_due_for_verification(self) -> list[tuple[int, int]]:
+        """提前验证已连接账号，临时失败则间隔重查；失效账号仍由续期计划恢复。"""
+        now = int(time.time())
+        with self._lock, self._connect() as db:
+            rows = db.execute(
+                "SELECT owner_admin_id,verification_checked_at FROM xianyu_admin_sessions "
+                "WHERE (verification_state='valid' AND verification_checked_at<=?) "
+                "OR (verification_state='pending' AND verification_checked_at<=?) "
+                "ORDER BY verification_checked_at,owner_admin_id",
+                (now - _SESSION_BACKGROUND_CHECK_SECONDS, now - _SESSION_BACKGROUND_RETRY_SECONDS),
+            ).fetchall()
+        return [(int(row[0]), int(row[1] or 0)) for row in rows]
+
+    def rotate_session_cookies(self, owner_admin_id: int, cookies: list[dict], *, expected_cookies: list[dict]) -> bool:
+        """保留续期中收到的凭据，但不会仅凭 Set-Cookie 标记账号有效。"""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if not self._same_session(db, owner_admin_id, expected_cookies):
+                return False
+            db.execute(
+                "UPDATE xianyu_admin_sessions SET cookies_ciphertext=? WHERE owner_admin_id=?",
+                (self._encrypt_cookies(cookies), int(owner_admin_id)),
+            )
+            return True
+
+    def _same_session(self, db, owner_admin_id: int, cookies: list[dict]) -> bool:
+        row = db.execute("SELECT cookies_ciphertext FROM xianyu_admin_sessions WHERE owner_admin_id=?", (int(owner_admin_id),)).fetchone()
+        if not row:
+            return False
+        try:
+            return self._decrypt_cookies(row["cookies_ciphertext"]) == cookies
+        except XianyuSessionExpired:
+            return False
+
+    def record_session_check(self, owner_admin_id: int, state: str, error: str = "", *, expected_cookies: list[dict] | None = None) -> bool:
+        """保留凭据并记录真实校验结果；旧请求不得覆盖刚扫码的新会话。"""
+        if state not in {"valid", "pending", "expired"}:
+            raise ValueError("闲鱼登录校验状态不正确")
+        with self._lock, self._connect() as db:
+            if expected_cookies is not None and not self._same_session(db, owner_admin_id, expected_cookies):
+                return False
+            return bool(db.execute(
+                "UPDATE xianyu_admin_sessions SET verification_state=?, verification_error=?, verification_checked_at=? WHERE owner_admin_id=?",
+                (state, str(error), int(time.time()), int(owner_admin_id)),
+            ).rowcount)
+
+    @staticmethod
+    def _session_status(row) -> dict:
+        if not row:
+            return {"connected": False, "has_session": False, "verification_state": "missing", "verification_checked_at": 0, "verification_error": "", "account_name": "", "account_id": "", "updated_at": 0, "verified_at": 0}
+        state = str(row["verification_state"] or "pending")
+        checked_at = int(row["verification_checked_at"] or 0)
+        if state == "valid" and int(time.time()) - checked_at >= _SESSION_CHECK_SECONDS:
+            state = "pending"
+        return {
+            "connected": state == "valid", "has_session": True,
+            "verification_state": state, "verification_checked_at": checked_at,
+            "verification_error": str(row["verification_error"] or ""),
+            "account_name": str(row["account_name"] or "闲鱼账号"),
+            "account_id": str(row["account_id"] or ""),
+            "updated_at": int(row["updated_at"] or 0), "verified_at": int(row["verified_at"] or 0),
+        }
 
     def status(self, owner_admin_id: int = 0) -> dict:
         with self._lock, self._connect() as db:
             row = db.execute(
-                "SELECT account_name, account_id, updated_at, verified_at "
+                "SELECT account_name, account_id, updated_at, verified_at, verification_state, verification_checked_at, verification_error "
                 "FROM xianyu_admin_sessions WHERE owner_admin_id=?",
                 (int(owner_admin_id),),
             ).fetchone()
-        if not row:
-            return {
-                "connected": False,
-                "account_name": "",
-                "account_id": "",
-                "updated_at": 0,
-                "verified_at": 0,
-            }
-        return {
-            "connected": True,
-            "account_name": str(row["account_name"] or "闲鱼账号"),
-            "account_id": str(row["account_id"] or ""),
-            "updated_at": int(row["updated_at"] or 0),
-            "verified_at": int(row["verified_at"] or 0),
-        }
+        return self._session_status(row)
 
     def statuses(self, owner_admin_ids: set[int] | None = None) -> list[dict]:
         """返回可见管理员的登录状态摘要，不返回任何 Cookie。"""
@@ -387,32 +623,32 @@ class XianyuRepository:
             params = normalized
         with self._lock, self._connect() as db:
             rows = db.execute(
-                "SELECT owner_admin_id, account_name, account_id, updated_at, verified_at "
+                "SELECT owner_admin_id, account_name, account_id, updated_at, verified_at, verification_state, verification_checked_at, verification_error "
                 f"FROM xianyu_admin_sessions{where} ORDER BY owner_admin_id",
                 params,
             ).fetchall()
         return [
             {
                 "owner_admin_id": int(row["owner_admin_id"]),
-                "connected": True,
-                "account_name": str(row["account_name"] or "闲鱼账号"),
-                "account_id": str(row["account_id"] or ""),
-                "updated_at": int(row["updated_at"] or 0),
-                "verified_at": int(row["verified_at"] or 0),
+                **self._session_status(row),
             }
             for row in rows
         ]
 
     def load_cookies(self, owner_admin_id: int = 0) -> list[dict] | None:
+        return self.load_session_cookies(owner_admin_id)[0]
+
+    def load_session_cookies(self, owner_admin_id: int) -> tuple[list[dict] | None, str]:
+        """同一次读取登录凭据和版本，重新扫码后不再复用旧账号缓存。"""
         with self._lock, self._connect() as db:
             row = db.execute(
-                "SELECT cookies_ciphertext FROM xianyu_admin_sessions "
+                "SELECT cookies_ciphertext, session_revision FROM xianyu_admin_sessions "
                 "WHERE owner_admin_id=?",
                 (int(owner_admin_id),),
             ).fetchone()
         if not row:
-            return None
-        return self._decrypt_cookies(row["cookies_ciphertext"])
+            return None, ""
+        return self._decrypt_cookies(row["cookies_ciphertext"]), row["session_revision"]
 
     def clear_session(self, owner_admin_id: int = 0) -> None:
         with self._lock, self._connect() as db:
@@ -427,7 +663,7 @@ class XianyuRepository:
         *,
         now: int | None = None,
     ) -> dict:
-        """合并同一波失效响应，仅在间隔确认后删除登录态。"""
+        """合并同一波失效响应；确认失效后仍保留恢复凭据，直到用户主动移除。"""
         checked_at = int(time.time()) if now is None else int(now)
         with self._lock, self._connect() as db:
             row = db.execute(
@@ -455,10 +691,11 @@ class XianyuRepository:
 
             if count >= _SESSION_EXPIRY_CONFIRMATIONS:
                 db.execute(
-                    "DELETE FROM xianyu_admin_sessions WHERE owner_admin_id=?",
-                    (int(owner_admin_id),),
+                    "UPDATE xianyu_admin_sessions SET expiry_failure_count=?, "
+                    "expiry_failure_last_at=?, verification_state='expired' WHERE owner_admin_id=?",
+                    (min(count, _SESSION_EXPIRY_CONFIRMATIONS), last_at, int(owner_admin_id)),
                 )
-                return {"count": count, "counted": counted, "cleared": True}
+                return {"count": count, "counted": counted, "cleared": False}
 
             if counted:
                 db.execute(
@@ -509,7 +746,17 @@ class XianyuRepository:
                 f"FROM xianyu_order_prices WHERE order_id IN ({placeholders})",
                 tuple(order_ids),
             ).fetchall()
-        return {
+            checks = db.execute(
+                "SELECT q.* FROM xianyu_order_query_status q "
+                "LEFT JOIN xianyu_admin_sessions s ON s.owner_admin_id=q.owner_admin_id "
+                f"WHERE q.order_id IN ({placeholders}) AND q.session_revision=COALESCE(s.session_revision,'')",
+                tuple(order_ids),
+            ).fetchall()
+            quantity_checked = {str(row[0]) for row in db.execute(
+                f"SELECT DISTINCT order_id FROM xianyu_revenue_order_evidence WHERE order_id IN ({placeholders})",
+                tuple(order_ids),
+            )}
+        prices = {
             str(row["order_id"]): {
                 "order_id": str(row["order_id"]),
                 "amount_cents": int(row["amount_cents"]),
@@ -518,9 +765,33 @@ class XianyuRepository:
                 "status_text": str(row["status_text"] or ""),
                 "queried_at": int(row["queried_at"] or 0),
                 "cached": True,
+                "quantity_checked": str(row["order_id"]) in quantity_checked,
             }
             for row in rows
         }
+        for row in checks:
+            order_id = str(row["order_id"])
+            prices[order_id] = {
+                **prices.get(order_id, {"order_id": order_id, "cached": False}),
+                "error": str(row["error"]), "query_checked_at": int(row["checked_at"]),
+                "stale": order_id in prices,
+            }
+        return prices
+
+    def save_query_error(self, order_id: str, error: str, *, owner_admin_id: int, expected_cookies: list[dict] | None = None) -> bool:
+        """查询失败与金额分开保存，刷新页面后仍能显示真实原因。"""
+        with self._lock, self._connect() as db:
+            if expected_cookies is not None:
+                present = db.execute("SELECT 1 FROM xianyu_admin_sessions WHERE owner_admin_id=?", (int(owner_admin_id),)).fetchone()
+                if present and not self._same_session(db, owner_admin_id, expected_cookies):
+                    return False
+            db.execute(
+                "INSERT INTO xianyu_order_query_status (order_id,owner_admin_id,error,checked_at,session_updated_at,session_revision) "
+                "VALUES (?,?,?,?,COALESCE((SELECT updated_at FROM xianyu_admin_sessions WHERE owner_admin_id=?),0),COALESCE((SELECT session_revision FROM xianyu_admin_sessions WHERE owner_admin_id=?),'')) "
+                "ON CONFLICT(order_id) DO UPDATE SET owner_admin_id=excluded.owner_admin_id,error=excluded.error,checked_at=excluded.checked_at,session_updated_at=excluded.session_updated_at,session_revision=excluded.session_revision",
+                (str(order_id), int(owner_admin_id), str(error), int(time.time()), int(owner_admin_id), int(owner_admin_id)),
+            )
+        return True
 
     def save_price(self, price: dict) -> dict:
         queried_at = int(price.get("queried_at") or time.time())
@@ -544,12 +815,41 @@ class XianyuRepository:
                     queried_at,
                 ),
             )
+            db.execute("DELETE FROM xianyu_order_query_status WHERE order_id=?", (str(price["order_id"]),))
+            if price.get("verification_owner_id") and price.get("order_verified"):
+                self._save_revenue_order_evidence(
+                    db, price["verification_owner_id"], price["order_id"],
+                    price.get("purchase_quantity"), "", queried_at, str(price.get("item_title") or ""),
+                )
+            elif price.get("verification_owner_id"):
+                # 旧接口形态缺少身份或数量时标记核对尝试，避免立即重复请求。
+                db.execute(
+                    "INSERT OR IGNORE INTO xianyu_revenue_order_evidence "
+                    "(owner_admin_id,order_id,purchase_quantity,issue,checked_at) VALUES (?,?,NULL,'',?)",
+                    (int(price["verification_owner_id"]), str(price["order_id"]), queried_at),
+                )
         return {
             **price,
             "amount_yuan": f"{int(price['amount_cents']) / 100:.2f}",
             "queried_at": queried_at,
             "cached": False,
+            "quantity_checked": bool(price.get("verification_owner_id")),
         }
+
+    @staticmethod
+    def _save_revenue_order_evidence(db, owner_admin_id, order_id, quantity, issue, checked_at, item_title=""):
+        db.execute(
+            "INSERT INTO xianyu_revenue_order_evidence "
+            "(owner_admin_id,order_id,purchase_quantity,issue,checked_at,item_title) VALUES (?,?,?,?,?,?) "
+            "ON CONFLICT(owner_admin_id,order_id) DO UPDATE SET "
+            "purchase_quantity=excluded.purchase_quantity,issue=excluded.issue,checked_at=excluded.checked_at,item_title=excluded.item_title "
+            "WHERE excluded.checked_at>=xianyu_revenue_order_evidence.checked_at",
+            (int(owner_admin_id), str(order_id), quantity, issue, int(checked_at), item_title),
+        )
+
+    def save_revenue_order_issue(self, owner_admin_id, order_id, issue):
+        with self._lock, self._connect() as db:
+            self._save_revenue_order_evidence(db, owner_admin_id, order_id, None, issue, time.time())
 
     @staticmethod
     def _public_actual_report(row: sqlite3.Row) -> dict:
@@ -559,9 +859,9 @@ class XianyuRepository:
             "order_owner_admin_id": int(row["order_owner_admin_id"]),
             "amount_cents": int(row["amount_cents"]),
             "amount_yuan": f"{int(row['amount_cents']) / 100:.2f}",
-            "evidence_name": str(row["evidence_name"] or "实际金额凭证"),
+            "evidence_name": str(row["evidence_name"] or ("实际金额凭证" if row["evidence_ciphertext"] else "")),
             "evidence_mime": str(row["evidence_mime"]),
-            "evidence_available": True,
+            "evidence_available": bool(row["evidence_ciphertext"]),
             "note": str(row["note"] or ""),
             "reporter_admin_id": int(row["reporter_admin_id"]),
             "reporter_name": str(row["reporter_name"]),
@@ -604,7 +904,7 @@ class XianyuRepository:
         reporter_name: str,
     ) -> dict:
         reported_at = int(time.time())
-        ciphertext = self._encrypt_evidence(evidence_content)
+        ciphertext = self._encrypt_evidence(evidence_content) if evidence_content else ""
         with self._lock, self._connect() as db:
             cursor = db.execute(
                 """
@@ -690,7 +990,7 @@ class XianyuRepository:
                 "SELECT * FROM xianyu_actual_revenue_reports WHERE id=?",
                 (int(report_id),),
             ).fetchone()
-        if not row:
+        if not row or not row["evidence_ciphertext"]:
             return None
         return {
             **self._public_actual_report(row),
@@ -713,6 +1013,14 @@ _repository_instance: XianyuRepository | None = None
 _repository_lock = threading.Lock()
 _pending_qr: dict[str, _PendingQr] = {}
 _pending_qr_lock = threading.RLock()
+_session_operation_locks = weakref.WeakKeyDictionary()
+
+
+def _session_operation_lock(repository, owner_admin_id: int) -> asyncio.Lock:
+    """同一账号的续期、验证和订单查询串行使用 Cookie，避免覆盖更新。"""
+    locks = _session_operation_locks.setdefault(asyncio.get_running_loop(), {})
+    key = (getattr(repository, "db_path", id(repository)), int(owner_admin_id))
+    return locks.setdefault(key, asyncio.Lock())
 
 
 def _repository() -> XianyuRepository:
@@ -741,14 +1049,16 @@ def _cookie_records(client: httpx.AsyncClient) -> list[dict]:
             "path": str(cookie.path or "/"),
             "expires": int(cookie.expires) if cookie.expires else None,
             "secure": bool(cookie.secure),
+            "domain_specified": bool(cookie.domain_specified),
+            "path_specified": bool(cookie.path_specified),
+            "http_only": cookie.has_nonstandard_attr("HttpOnly"),
         })
     return records
 
 
-def _client_from_cookie_records(records: list[dict]) -> httpx.AsyncClient:
+def _client_from_cookie_records(records: list[dict], *, transport=None) -> httpx.AsyncClient:
     cookies = httpx.Cookies()
     now = int(time.time())
-    flattened: dict[str, tuple[int, str]] = {}
     for item in records:
         expires = item.get("expires")
         if expires and int(expires) <= now:
@@ -763,23 +1073,31 @@ def _client_from_cookie_records(records: list[dict]) -> httpx.AsyncClient:
             for allowed in _ALLOWED_COOKIE_DOMAINS
         ):
             continue
-        priority = 1 if domain.endswith("goofish.com") else 0
-        if name not in flattened or priority >= flattened[name][0]:
-            flattened[name] = (priority, value)
-    for name, (_priority, value) in flattened.items():
-        cookies.set(name, value, domain=".goofish.com", path="/")
+        cookies.jar.set_cookie(Cookie(
+            version=0, name=name, value=value, port=None, port_specified=False,
+            domain=domain, domain_specified=bool(item.get("domain_specified", True)),
+            domain_initial_dot=domain.startswith("."), path=path,
+            path_specified=bool(item.get("path_specified", True)),
+            secure=bool(item.get("secure", False)), expires=int(expires) if expires else None,
+            discard=not bool(expires), comment=None, comment_url=None,
+            rest={"HttpOnly": None} if item.get("http_only") else {}, rfc2109=False,
+        ))
     return httpx.AsyncClient(
         cookies=cookies,
         follow_redirects=True,
         timeout=15,
         headers={"User-Agent": _UA},
         trust_env=False,
+        transport=transport,
     )
 
 
 def _cookie_value(client: httpx.AsyncClient, name: str) -> str:
-    for cookie in client.cookies.jar:
-        if cookie.name == name and str(cookie.domain or "").endswith("goofish.com"):
+    # MTop 签名优先使用网站共享 Cookie，忽略已经到期的同名记录。
+    for cookie in sorted(client.cookies.jar, key=lambda item: item.domain.lstrip(".") != "goofish.com"):
+        if cookie.name == name and not cookie.is_expired() and (
+            cookie.domain.lstrip(".") == "goofish.com" or cookie.domain.endswith(".goofish.com")
+        ):
             return str(cookie.value or "")
     return ""
 
@@ -850,6 +1168,11 @@ async def _mtop_request(
             continue
         break
     log.info("闲鱼 MTop 请求未成功: api=%s ret=%s", api, last_failure[:160])
+    if api == "mtop.idle.web.trade.order.detail":
+        if any(marker in last_failure for marker in ("订单不存在", "交易不存在", "无权查看该订单", "无权查看此订单", "订单不属于当前用户")):
+            raise XianyuOrderMismatch("闲鱼未找到该订单，或订单不属于本人账号")
+        if any(marker in last_failure.upper() for marker in ("ORDER_NOT_EXIST", "TRADE_NOT_EXIST", "ORDER_NOT_FOUND")):
+            raise XianyuOrderMismatch("闲鱼订单不存在")
     raise XianyuUpstreamError(
         "当前闲鱼账号暂时无法读取该订单，请确认订单属于已登录账号"
     )
@@ -915,6 +1238,8 @@ async def _merchant_mtop_request(
             continue
         break
     log.info("闲鱼卖家订单请求未成功: ret=%s", last_failure[:160])
+    if last_failure.partition("::")[0] == "COMMON_SYSTEM_ERROR":
+        raise XianyuMerchantSystemError("闲鱼卖家订单接口暂时异常，请稍后重试")
     raise XianyuUpstreamError("当前闲鱼账号暂时无法读取卖家订单，请稍后重试")
 
 
@@ -1086,16 +1411,22 @@ async def _fetch_merchant_orders(
     status: str,
     *,
     max_pages: int = _MAX_MERCHANT_ORDER_PAGES,
+    page_size: int = _MERCHANT_ORDER_PAGE_SIZE,
+    parse_order=_parse_merchant_order,
+    start_page: int = 1,
+    order_id: str = "",
+    request_page=None,
 ) -> dict:
+    read_page = request_page or _merchant_mtop_request
     query_code = "NOT_SHIP" if status == "pending_ship" else "ALL"
     orders: dict[str, dict] = {}
     next_page = False
     total_count = 0
-    for page in range(1, max(1, int(max_pages)) + 1):
-        payload = await _merchant_mtop_request(client, {
+    for page in range(start_page, start_page + max(1, int(max_pages))):
+        payload = await read_page(client, {
             "pageNumber": page,
-            "rowsPerPage": _MERCHANT_ORDER_PAGE_SIZE,
-            "orderIds": "",
+            "rowsPerPage": page_size,
+            "orderIds": order_id,
             "queryCode": query_code,
             "orderSearchParam": "{}",
         })
@@ -1107,7 +1438,7 @@ async def _fetch_merchant_orders(
         for item in module.get("items") or []:
             if not isinstance(item, dict):
                 continue
-            parsed = _parse_merchant_order(item)
+            parsed = parse_order(item)
             if not parsed or (status != "all" and parsed["status"] != status):
                 continue
             orders[parsed["order_id"]] = parsed
@@ -1189,14 +1520,23 @@ async def _fetch_order_price(
         {"tid": order_id},
     )
     data = payload.get("data") or {}
+    returned_order_id = str(data.get("orderId") or "").strip()
+    if returned_order_id and returned_order_id != order_id:
+        raise XianyuOrderMismatch("闲鱼返回的订单号与申请填写的订单号不一致")
+    if data.get("seller") is False:
+        raise XianyuOrderMismatch("该闲鱼订单不属于当前卖家")
     amount_cents = _yuan_to_cents(_price_value(data))
     item_info = _order_detail_section(data, "itemInfo")
+    raw_quantity = str(item_info.get("buyAmount") or "").strip()
+    quantity = int(raw_quantity) if re.fullmatch(r"[1-9][0-9]{0,8}", raw_quantity) else None
     return {
         "order_id": order_id,
         "amount_cents": amount_cents,
         "item_title": _first_text(item_info, "title", "itemTitle", "name"),
         "status_text": _order_status_text(data),
         "queried_at": int(time.time()),
+        "order_verified": returned_order_id == order_id and data.get("seller") is True,
+        "purchase_quantity": quantity,
     }
 
 
@@ -1242,8 +1582,9 @@ def _confirm_expired_session(
         )
     elif result["counted"]:
         log.warning(
-            "管理员 %s 的闲鱼登录校验首次异常，暂时保留登录态: %s",
+            "管理员 %s 的闲鱼登录校验异常（第 %s 次确认），已保留恢复凭据: %s",
             owner_admin_id,
+            result["count"],
             detail,
         )
     else:
@@ -1257,7 +1598,7 @@ def _confirm_expired_session(
 def _session_expiry_message(cleared: bool) -> str:
     if cleared:
         return "闲鱼登录状态经连续确认后已失效，请重新扫码登录"
-    return "闲鱼登录校验暂时异常，已保留登录状态，稍后将自动重试"
+    return "闲鱼登录校验已失效，请重新扫码登录（已保留登录状态凭据）"
 
 
 def _handle_price_session_expiry(
@@ -1266,7 +1607,12 @@ def _handle_price_session_expiry(
     exc: XianyuSessionExpired,
     *,
     confirm: bool,
+    expected_cookies: list[dict] | None = None,
 ) -> bool:
+    recorder = getattr(repository, "record_session_check", None)
+    if callable(recorder):
+        if not recorder(owner_admin_id, "expired", "闲鱼登录状态已失效，请重新扫码登录", expected_cookies=expected_cookies):
+            return False
     if confirm:
         return _confirm_expired_session(repository, owner_admin_id, exc)
     detail = str(exc).strip()[:120] or type(exc).__name__
@@ -1371,9 +1717,7 @@ def _visible_success_xianyu_owners(
 ) -> dict[str, int]:
     owner_filter = _owner_query_filter(user)
     if attempts is None or applications is None:
-        audit = _audit_snapshot_for_user(user)
-        attempts = audit["results"]
-        applications = audit["applications"]
+        return _success_revenue_owners(_revenue_success_rows_for_user(user))
     attempts_by_job = {
         str(row.get("job_id")): row
         for row in attempts
@@ -1410,8 +1754,31 @@ def _visible_success_xianyu_owners(
             or attempt.get("xianyu_order_id")
             or ""
         ).strip()
-        if _ORDER_ID_RE.fullmatch(order_id):
+        # 占位订单也要先按归属授权，再由金额接口逐条返回格式错误。
+        if order_id:
             allowed[order_id] = owner_admin_id
+    return allowed
+
+
+def _success_revenue_owners(rows: list[dict]) -> dict[str, int]:
+    return {
+        str(row["xianyu_order_id"]).strip(): int(row["owner_admin_id"])
+        for row in rows
+        if str(row.get("xianyu_order_id") or "").strip() and row.get("owner_admin_id")
+    }
+
+
+def _visible_cpp_success_xianyu_owners(user: dict) -> dict[str, int]:
+    from ..cpp_business.router import repository as cpp_repository
+
+    allowed: dict[str, int] = {}
+    for task in cpp_repository.audit_tasks(_visible_owner_ids_for(user)):
+        if task.get("status") != "success" and not task.get("success_at"):
+            continue
+        order_id = str(task.get("xianyu_order_id") or "").strip()
+        owner_id = int(task.get("owner_admin_id") or 0)
+        if order_id and owner_id and _can_access_owner(user, owner_id):
+            allowed.setdefault(order_id, owner_id)
     return allowed
 
 
@@ -1586,11 +1953,125 @@ async def _cleanup_pending() -> None:
         await _remove_pending(session_id)
 
 
+def _session_renew_enabled() -> bool:
+    return os.environ.get("XIANYU_SESSION_RENEW_ENABLED", "1").lower() not in {"0", "false", "off"}
+
+
+async def _renew_session_client(repository, owner_admin_id: int, client, cookies: list[dict], *, recovery: bool = False) -> dict | None:
+    """续期后必须实际读取到账号；旧任务不能覆盖新扫码或已移除的会话。"""
+    if not _session_renew_enabled() or not any(item.get("name") == "unb" and item.get("value") for item in cookies):
+        return None
+    if not repository.claim_session_renewal(owner_admin_id, cookies, recovery=recovery):
+        return None
+    saved_cookies = cookies
+    long_login_refreshed = False
+    verified = False
+    try:
+        long_login_refreshed = await _renew_login_cookies(client)
+        account = await _verify_account(client)
+        updated = _cookie_records(client)
+        if not repository.rotate_session_cookies(owner_admin_id, updated, expected_cookies=cookies):
+            raise XianyuUpstreamError("闲鱼登录凭据已更新，请重试")
+        saved_cookies = updated
+        repository.save_session(account["account_name"], account["account_id"], updated, owner_admin_id, expected_cookies=updated)
+        verified = True
+        log.info("管理员 %s 的闲鱼后台会话维护完成，长登录续期=%s", owner_admin_id, long_login_refreshed)
+        return account
+    except (XianyuUpstreamError, httpx.HTTPError) as exc:
+        updated = _cookie_records(client)
+        if repository.rotate_session_cookies(owner_admin_id, updated, expected_cookies=cookies):
+            saved_cookies = updated
+            repository.record_session_check(
+                owner_admin_id, "expired" if isinstance(exc, XianyuSessionExpired) else "pending",
+                _public_order_error(exc), expected_cookies=updated,
+            )
+        long_login_refreshed = False
+        # 不记录响应正文、Cookie 或带身份参数的上游 URL。
+        log.info("管理员 %s 的闲鱼会话维护未通过，保留凭据并延后重试: %s", owner_admin_id, type(exc).__name__)
+        raise
+    finally:
+        repository.finish_session_renewal(owner_admin_id, saved_cookies, success=long_login_refreshed and verified)
+
+
+async def _verify_with_recovery(repository, owner_admin_id: int, client, cookies: list[dict]) -> tuple[dict, list[dict]]:
+    try:
+        return await _verify_account(client), cookies
+    except XianyuSessionExpired:
+        account = await _renew_session_client(repository, owner_admin_id, client, cookies, recovery=True)
+        if account is None:
+            raise
+        return account, _cookie_records(client)
+
+
+async def _maintain_sessions_once(repository) -> None:
+    for owner_admin_id in repository.sessions_due_for_renewal():
+        lock = _session_operation_lock(repository, owner_admin_id)
+        if lock.locked():
+            continue
+        async with lock:
+            try:
+                cookies = repository.load_cookies(owner_admin_id)
+                if not cookies:
+                    continue
+                client = _client_from_cookie_records(cookies)
+                try:
+                    await _renew_session_client(repository, owner_admin_id, client, cookies)
+                finally:
+                    await client.aclose()
+            except (XianyuUpstreamError, httpx.HTTPError):
+                # 状态与重试计划已记录；其他账号仍继续维护。
+                continue
+            except Exception as exc:  # noqa: BLE001 - 单账号异常不能终止后台服务
+                log.warning("管理员 %s 的闲鱼会话维护发生异常: %s", owner_admin_id, type(exc).__name__)
+
+
+async def _maintain_session_verifications_once(repository) -> None:
+    semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
+
+    async def check(owner_admin_id, checked_at):
+        async with semaphore:
+            lock = _session_operation_lock(repository, owner_admin_id)
+            if lock.locked():
+                return
+            async with lock:
+                status = repository.status(owner_admin_id)
+                # 订单查询或前台验证可能已经更新了这份会话。
+                if (not status.get("has_session") or status.get("verification_state") == "expired"
+                        or int(status.get("verification_checked_at") or 0) != checked_at):
+                    return
+                try:
+                    await _check_saved_session_locked(repository, owner_admin_id, force=True)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("管理员 %s 的闲鱼后台验证异常: %s", owner_admin_id, type(exc).__name__)
+
+    await asyncio.gather(*(check(owner, checked_at)
+                           for owner, checked_at in repository.sessions_due_for_verification()))
+
+
+async def _session_maintenance_loop() -> None:
+    log.info("闲鱼后台会话维护已启动：提前验证，每小时续期，失败后间隔重试")
+    while True:
+        try:
+            repository = _repository()
+            await asyncio.gather(
+                _maintain_sessions_once(repository),
+                _maintain_session_verifications_once(repository),
+            )
+        except Exception as exc:  # noqa: BLE001 - 下一轮仍继续维护
+            log.warning("闲鱼后台续期检查异常: %s", type(exc).__name__)
+        await asyncio.sleep(_SESSION_MAINTENANCE_TICK_SECONDS)
+
+
 @asynccontextmanager
 async def _xianyu_lifespan(_app):
+    maintenance = asyncio.create_task(_session_maintenance_loop(), name="xianyu-session-maintenance") if _session_renew_enabled() else None
     try:
         yield
     finally:
+        if maintenance is not None:
+            maintenance.cancel()
+            with suppress(asyncio.CancelledError):
+                await maintenance
         with _pending_qr_lock:
             session_ids = list(_pending_qr)
         for session_id in session_ids:
@@ -1634,14 +2115,81 @@ def xianyu_sessions_status(request: Request):
     return _repository_for(user).statuses(owner_ids)
 
 
+async def _check_saved_session(repository, owner_admin_id: int, *, force: bool = False) -> dict:
+    async with _session_operation_lock(repository, owner_admin_id):
+        return await _check_saved_session_locked(repository, owner_admin_id, force=force)
+
+
+async def _check_saved_session_locked(repository, owner_admin_id: int, *, force: bool = False) -> dict:
+    status = repository.status(owner_admin_id)
+    if not status.get("has_session"):
+        return status
+    cooldown = _SESSION_CHECK_SECONDS if status.get("connected") else _QUERY_RETRY_SECONDS
+    if not force and status.get("verification_checked_at") and int(time.time()) - int(status["verification_checked_at"]) < cooldown:
+        return status
+    try:
+        cookies = repository.load_cookies(owner_admin_id)
+    except XianyuSessionExpired:
+        repository.record_session_check(owner_admin_id, "expired", "闲鱼登录凭据无法读取，请重新扫码登录")
+        return repository.status(owner_admin_id)
+    if not cookies:
+        return repository.status(owner_admin_id)
+    client = _client_from_cookie_records(cookies)
+    try:
+        account, cookies = await _verify_with_recovery(repository, owner_admin_id, client, cookies)
+        repository.save_session(account["account_name"], account["account_id"], _cookie_records(client), owner_admin_id, expected_cookies=cookies)
+    except XianyuSessionExpired:
+        repository.record_session_check(owner_admin_id, "expired", "闲鱼登录状态已失效，请重新扫码登录", expected_cookies=cookies)
+    except (XianyuUpstreamError, httpx.HTTPError) as exc:
+        repository.record_session_check(owner_admin_id, "pending", _public_order_error(exc), expected_cookies=cookies)
+    finally:
+        await client.aclose()
+    return repository.status(owner_admin_id)
+
+
+@router.post("/sessions/verify")
+async def xianyu_sessions_verify(body: dict, request: Request):
+    user = _request_admin(request)
+    repository = _repository_for(user)
+    visible = None if user.get("role") == "super_admin" else set(_visible_owner_ids_for(user) or {int(user["id"])})
+    sessions = repository.statuses(visible)
+    requested = body.get("owner_ids")
+    if requested is not None:
+        if not isinstance(requested, list) or len(requested) > 100:
+            raise HTTPException(400, "owner_ids 必须是最多 100 个代理 ID 的数组")
+        try:
+            owner_ids = {int(value) for value in requested}
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(400, "代理 ID 不正确") from exc
+        if any(not _can_access_owner(user, owner_id) for owner_id in owner_ids):
+            raise HTTPException(404, "闲鱼账号不存在")
+        sessions = [item for item in sessions if item["owner_admin_id"] in owner_ids]
+    semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
+    async def check(item):
+        async with semaphore:
+            await _check_saved_session(repository, item["owner_admin_id"], force=body.get("force") is True)
+    await asyncio.gather(*(check(item) for item in sessions))
+    return {"session": repository.status(int(user["id"])), "sessions": repository.statuses(visible)}
+
+
+def _invalid_order_price(order_id: str) -> dict:
+    """格式错误只影响对应订单，不写入金额或触发登录态与上游查询。"""
+    return {
+        "order_id": order_id,
+        "cached": False,
+        "error": "闲鱼订单号格式不正确，请核对该记录填写的订单号",
+        "error_code": "invalid_order_id",
+        "query_checked_at": int(time.time()),
+    }
+
+
 def xianyu_cached_revenue_snapshot(
     request: Request,
     audit: dict | None = None,
 ) -> dict:
     """Return cached revenue only; live platform verification remains a background task."""
     user = _request_admin(request)
-    repository = _repository_for(user)
-    order_ids = list(
+    owners = (
         _visible_success_xianyu_owners(
             user,
             attempts=audit.get("results"),
@@ -1650,17 +2198,42 @@ def xianyu_cached_revenue_snapshot(
         if audit is not None
         else _visible_success_xianyu_owners(user)
     )
+    repository = _repository_for(user)
+    return {
+        "session": repository.status(int(user["id"])),
+        "orders": _cached_revenue_prices(repository, owners),
+    }
+
+
+def _cached_revenue_prices(repository, owners):
+    order_ids = list(owners)
     orders = []
     for start in range(0, len(order_ids), _MAX_PRICE_ORDER_IDS):
         batch = order_ids[start:start + _MAX_PRICE_ORDER_IDS]
-        cached = _effective_prices(repository, repository.cached_prices(batch), batch)
+        valid_ids = [order_id for order_id in batch if _ORDER_ID_RE.fullmatch(order_id)]
+        cached = _effective_prices(repository, repository.cached_prices(valid_ids), valid_ids)
+        cached.update({
+            order_id: {**_invalid_order_price(order_id), "query_checked_at": 0}
+            for order_id in batch if order_id not in valid_ids
+        })
         orders.extend(
-            cached.get(order_id) or {"order_id": order_id, "cached": False}
+            {**(cached.get(order_id) or {"order_id": order_id, "cached": False}), "owner_admin_id": owners[order_id]}
             for order_id in batch
         )
+    return orders
+
+
+_revenue_history = RevenueSnapshotHistory()
+
+
+def xianyu_revenue_history_snapshot(request: Request, cursor: str) -> dict:
+    user = _request_admin(request)
+    repository = _repository_for(user)
+    rows = _revenue_success_rows_for_user(user)
+    prices = _cached_revenue_prices(repository, _success_revenue_owners(rows))
     return {
+        **_revenue_history.changes(_read_scope_key(user), cursor, rows=rows, prices=prices),
         "session": repository.status(int(user["id"])),
-        "orders": orders,
     }
 
 
@@ -1755,22 +2328,25 @@ async def xianyu_qr_poll(body: dict, request: Request):
             "account_name": "已扫码闲鱼账号",
             "account_id": "",
         }
+        account_verified = False
         try:
             account = await _verify_account(pending.client)
+            account_verified = True
         except (XianyuUpstreamError, httpx.HTTPError, ValueError):
-            log.info("闲鱼扫码已确认，账号昵称暂未读取到，保留已验证登录态")
+            log.info("闲鱼扫码已确认，平台有效性尚未验证，保存凭据等待校验")
         cookie_records = _cookie_records(pending.client)
         saved = _repository_for(actor).save_session(
             account["account_name"],
             account["account_id"],
             cookie_records,
             owner_admin_id,
+            verified=account_verified,
         )
         log.info("管理员 %s 已更新自己的闲鱼扫码登录态", actor.get("id"))
         await _remove_pending(session_id)
         return {
             "status": "confirmed",
-            "message": "闲鱼账号登录成功",
+            "message": "闲鱼账号登录成功" if account_verified else "扫码已完成，等待平台验证登录状态",
             "session": saved,
         }
     except Exception as exc:
@@ -1881,6 +2457,14 @@ def _task_xianyu_order_id(task: dict) -> str:
     ).strip()
 
 
+def _application_ticket_count(task: dict) -> int:
+    raw = task.get("count") or task.get("quantity") or task.get("ticket_count")
+    try:
+        return int(raw or (task.get("assign_body") or {}).get("count") or len(task.get("buyer_ids") or []))
+    except (ValueError, TypeError):
+        return 0
+
+
 def _task_account_name(task: dict, accounts: dict[str, Any]) -> str:
     """优先使用账号仓库中的当前 B 站用户名，绝不把内部账号 ID 当名称。"""
     account_id = str(task.get("account_id") or "").strip()
@@ -1930,9 +2514,72 @@ def _reconciliation_application_tasks(request: Request, user: dict) -> tuple[lis
     return [*bilibili_tasks, *cpp_tasks], {**bilibili_accounts, **cpp_accounts}
 
 
+def _reconciliation_owner_scope(user, raw_owner_id):
+    """只读取管理员有权核对且已连接闲鱼账号的代理。"""
+    selected_owner_id: int | None = None
+    if raw_owner_id not in (None, "", "all"):
+        try:
+            selected_owner_id = int(raw_owner_id)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(400, "代理筛选不正确") from exc
+        if not _can_access_owner(user, selected_owner_id):
+            raise HTTPException(404, "代理不存在")
+
+    repository = _repository_for(user)
+    visible_owner_ids = _visible_owner_ids_for(user)
+    session_rows = repository.statuses(visible_owner_ids)
+    sessions = {
+        int(item.get("owner_admin_id") or 0): item
+        for item in session_rows
+        if item.get("connected") is not False
+        and (visible_owner_ids is None or int(item.get("owner_admin_id") or 0) in visible_owner_ids)
+    }
+    if selected_owner_id is not None:
+        if selected_owner_id not in sessions:
+            raise HTTPException(409, "所选代理尚未扫码登录闲鱼账号")
+        owner_ids = [selected_owner_id]
+    else:
+        owner_ids = sorted(sessions)
+        if not owner_ids:
+            raise HTTPException(409, "当前代理范围内没有已登录的闲鱼账号")
+
+    return repository, owner_ids, sessions
+
+
+@router.get("/orders/products")
+async def xianyu_reconciliation_products(request: Request, owner_admin_id: str = "all", force: bool = False):
+    """上号详情商品目录，仅返回商品 ID 与标题。"""
+    from .xianyu_broadcast import _seller_session
+    from .xianyu_order_preview import preview_orders
+
+    user = _request_admin(request)
+    repository, owner_ids, _ = _reconciliation_owner_scope(user, owner_admin_id)
+    products = {}
+    errors = []
+    for owner in owner_ids:
+        try:
+            async with _seller_session(repository, owner) as (client, _, cache):
+                orders, partial = await preview_orders(client, cache, force=force, allow_partial=True)
+                if partial:
+                    errors.append({"owner_admin_id": owner, "message": "订单目录不完整，请刷新重试"})
+                for order in orders:
+                    item_id = str(order.get("item_id") or "")
+                    if not _ITEM_ID_RE.fullmatch(item_id):
+                        continue
+                    title = str(order.get("title") or item_id)
+                    if item_id not in products or products[item_id]["title"] == item_id:
+                        products[item_id] = {"item_id": item_id, "title": title}
+        except HTTPException as exc:
+            errors.append({"owner_admin_id": owner, "message": str(exc.detail)})
+    return {"items": list(products.values()), "errors": errors}
+
+
 @router.post("/orders/missing-applications")
 async def xianyu_missing_application_orders(body: dict, request: Request):
     """列出闲鱼中存在、但当前控制台活动批次里没有申请的卖家订单。"""
+    from .xianyu_application_links import group_links, read_links, suggest_links
+    from .xianyu_order_preview import _parse_shipping_order
+
     user = _request_admin(request)
     business = str(body.get("business") or "bilibili").strip().lower()
     if business not in {"bilibili", "cpp"}:
@@ -1959,38 +2606,15 @@ async def xianyu_missing_application_orders(body: dict, request: Request):
             raise HTTPException(400, "规格筛选不正确")
         selected_specs.add(spec)
 
-    raw_owner_id = body.get("owner_admin_id")
-    selected_owner_id: int | None = None
-    if raw_owner_id not in (None, "", "all"):
-        try:
-            selected_owner_id = int(raw_owner_id)
-        except (TypeError, ValueError) as exc:
-            raise HTTPException(400, "代理筛选不正确") from exc
-        if not _can_access_owner(user, selected_owner_id):
-            raise HTTPException(404, "代理不存在")
-
     campaign_scopes = _selected_campaign_scopes(body, business)
-    repository = _repository_for(user)
-    visible_owner_ids = _visible_owner_ids_for(user)
-    session_rows = repository.statuses(visible_owner_ids)
-    sessions = {
-        int(item.get("owner_admin_id") or 0): item
-        for item in session_rows
-        if item.get("connected") is not False
-        and (visible_owner_ids is None or int(item.get("owner_admin_id") or 0) in visible_owner_ids)
-    }
-    if selected_owner_id is not None:
-        if selected_owner_id not in sessions:
-            raise HTTPException(409, "所选代理尚未扫码登录闲鱼账号")
-        owner_ids = [selected_owner_id]
-    else:
-        owner_ids = sorted(sessions)
-        if not owner_ids:
-            raise HTTPException(409, "当前代理范围内没有已登录的闲鱼账号")
+    repository, owner_ids, sessions = _reconciliation_owner_scope(user, body.get("owner_admin_id"))
 
     tasks, accounts = _reconciliation_application_tasks(request, user)
+    supplemental = group_links(await asyncio.to_thread(read_links, repository))
     existing_orders: set[tuple[int, str]] = set()
+    observed_links = set()
     scoped_applications: list[dict] = []
+    link_candidates: list[dict] = []
     for task in tasks:
         owner_admin_id = int(task.get("owner_admin_id") or 0)
         if owner_admin_id not in owner_ids:
@@ -1998,116 +2622,158 @@ async def xianyu_missing_application_orders(body: dict, request: Request):
         # 仅以所选来源、活动与开抢时间的并集核对，避免未选的另一端活动影响结果。
         order_id = _task_xianyu_order_id(task)
         is_current_campaign = _task_matches_campaign_scopes(task, campaign_scopes)
-        if order_id and is_current_campaign:
-            existing_orders.add((owner_admin_id, order_id))
-        if not is_current_campaign:
+        if not order_id or not is_current_campaign:
             continue
-        if order_id:
-            scoped_applications.append({
-                "task_id": str(
-                    task.get("id")
-                    or task.get("task_id")
-                    or task.get("application_task_id")
-                    or ""
-                ),
-                "order_id": order_id,
-                "owner_admin_id": owner_admin_id,
-                "account_label": _task_account_name(task, accounts),
-                "business": str(task.get("_reconciliation_business") or business).strip().lower(),
-                "created_at": task.get("created_at") or task.get("application_created_at") or 0,
-                "status": str(task.get("status") or task.get("application_status") or "").strip(),
+        task_id = str(task.get("task_id") or task.get("id") or task.get("application_task_id") or "")
+        source = str(task.get("_reconciliation_business") or business)
+        link_key = (source, task_id, owner_admin_id, order_id)
+        related = supplemental.get(link_key, [])
+        if related:
+            observed_links.add(link_key)
+        existing_orders.add((owner_admin_id, order_id))
+        existing_orders.update((owner_admin_id, link["order_id"]) for link in related)
+        application = {
+            "task_id": task_id, "order_id": order_id, "owner_admin_id": owner_admin_id,
+            "account_label": _task_account_name(task, accounts), "business": source,
+            "created_at": task.get("created_at") or task.get("application_created_at") or 0,
+            "status": str(task.get("status") or task.get("application_status") or "").strip(),
+        }
+        scoped_applications.append(application)
+        quantity = _application_ticket_count(task)
+        if task_id and quantity > 1 and _can_manage_owner(user, owner_admin_id) and re.fullmatch(r"[0-9]{12,24}", order_id):
+            link_candidates.append({
+                **application, "quantity": quantity, "sale_at": _task_sale_window_ms(task),
+                "event_name": task.get("project_name") or task.get("event_name") or task.get("label") or "",
+                "linked_quantity": sum(link["quantity"] for link in related),
             })
 
+    # 结束的申请可能已退出调度列表，已保存的关联仍按原活动批次核对。
+    for source in ("bilibili", "cpp"):
+        archived_keys = {key for key in supplemental.keys() - observed_links
+                         if key[0] == source and key[2] in owner_ids}
+        if not archived_keys:
+            continue
+        if source == "bilibili":
+            archive = (await asyncio.to_thread(_audit_snapshot_for_user, user))["applications"]
+        else:
+            from ..cpp_business.router import repository as cpp_repository
+
+            archive = await asyncio.to_thread(cpp_repository.audit_tasks, set(owner_ids))
+        for application in archive:
+            task_id = str(application.get("application_task_id") or application.get("task_id") or "")
+            owner = int(application.get("owner_admin_id") or 0)
+            primary_id = _task_xianyu_order_id(application)
+            key = (source, task_id, owner, primary_id)
+            if key in archived_keys and _task_matches_campaign_scopes(
+                {**application, "_reconciliation_business": source}, campaign_scopes
+            ):
+                existing_orders.add((owner, primary_id))
+                existing_orders.update((owner, link["order_id"]) for link in supplemental[key])
+
     matched_orders: list[dict] = []
+    order_facts: dict[tuple[int, str], tuple[str, int]] = {}
     errors: list[dict] = []
     fully_queried_owner_ids: set[int] = set()
     truncated = False
     for owner_admin_id in owner_ids:
-        try:
-            cookies = repository.load_cookies(owner_admin_id)
-        except XianyuSessionExpired as exc:
-            cleared = _confirm_expired_session(repository, owner_admin_id, exc)
-            errors.append({
-                "owner_admin_id": owner_admin_id,
-                "message": _session_expiry_message(cleared),
-            })
-            continue
-        if not cookies:
-            errors.append({
-                "owner_admin_id": owner_admin_id,
-                "message": "该代理尚未扫码登录闲鱼账号",
-            })
-            continue
-
-        client = _client_from_cookie_records(cookies)
-        try:
-            fetched = await _fetch_merchant_orders(client, status)
-            truncated = truncated or bool(fetched.get("truncated"))
-            owner_orders: list[dict] = []
-            for order in fetched.get("orders") or []:
-                if str(order.get("item_id") or "") != item_id:
-                    continue
-                owner_orders.append({
-                    **order,
-                    "spec_name": str(order.get("spec_name") or "").strip(),
-                    "spec_value": str(order.get("spec_value") or "").strip(),
+        async with _session_operation_lock(repository, owner_admin_id):
+            try:
+                cookies = repository.load_cookies(owner_admin_id)
+            except XianyuSessionExpired as exc:
+                cleared = _confirm_expired_session(repository, owner_admin_id, exc)
+                errors.append({
                     "owner_admin_id": owner_admin_id,
+                    "message": _session_expiry_message(cleared),
                 })
+                continue
+            if not cookies:
+                errors.append({
+                    "owner_admin_id": owner_admin_id,
+                    "message": "该代理尚未扫码登录闲鱼账号",
+                })
+                continue
 
-            # 卖家订单列表不一定返回 skuInfo。默认只补查最终会展示的缺失订单；
-            # 选择规格后需补齐全部候选订单，确保规格过滤和统计口径一致。
-            orders_needing_spec = [
-                order for order in owner_orders
-                if (
-                    selected_specs
-                    or (
-                        owner_admin_id,
-                        str(order.get("order_id") or ""),
-                    ) not in existing_orders
-                )
-                and not (order.get("spec_name") or order.get("spec_value"))
-            ]
-            semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
+            client = _client_from_cookie_records(cookies)
+            try:
+                try:
+                    fetched = await _fetch_merchant_orders(client, status, parse_order=_parse_shipping_order)
+                except XianyuSessionExpired:
+                    recovered = await _renew_session_client(repository, owner_admin_id, client, cookies, recovery=True)
+                    if recovered is None:
+                        raise
+                    cookies = _cookie_records(client)
+                    fetched = await _fetch_merchant_orders(client, status, parse_order=_parse_shipping_order)
+                truncated = truncated or bool(fetched.get("truncated"))
+                owner_orders: list[dict] = []
+                for order in fetched.get("orders") or []:
+                    buyer = str(order.get("buyer") or "")
+                    quantity = order.get("purchase_quantity")
+                    if buyer.isdigit() and buyer != "0" and quantity:
+                        order_facts[(owner_admin_id, order["order_id"])] = (buyer, quantity)
+                    if str(order.get("item_id") or "") != item_id:
+                        continue
+                    owner_orders.append({
+                        **{field: order[field] for field in ("order_id", "item_id", "status", "status_text", "created_at") if field in order},
+                        "spec_name": str(order.get("spec_name") or "").strip(),
+                        "spec_value": str(order.get("spec_value") or "").strip(),
+                        "owner_admin_id": owner_admin_id,
+                    })
 
-            async def enrich_spec(order: dict) -> None:
-                async with semaphore:
-                    try:
-                        order.update(await _fetch_order_spec(
-                            client,
+                # 卖家订单列表不一定返回 skuInfo。默认只补查最终会展示的缺失订单；
+                # 选择规格后需补齐全部候选订单，确保规格过滤和统计口径一致。
+                orders_needing_spec = [
+                    order for order in owner_orders
+                    if (
+                        selected_specs
+                        or (
+                            owner_admin_id,
                             str(order.get("order_id") or ""),
-                        ))
-                    except (XianyuSessionExpired, XianyuUpstreamError, httpx.HTTPError) as exc:
-                        log.info(
-                            "读取闲鱼订单 %s 规格失败，保留空规格: %s",
-                            order.get("order_id"),
-                            exc,
-                        )
+                        ) not in existing_orders
+                    )
+                    and not (order.get("spec_name") or order.get("spec_value"))
+                ]
+                semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
 
-            if orders_needing_spec:
-                await asyncio.gather(*(enrich_spec(order) for order in orders_needing_spec))
-            matched_orders.extend(owner_orders)
-            if not fetched.get("truncated"):
-                fully_queried_owner_ids.add(owner_admin_id)
-            session = sessions.get(owner_admin_id) or {}
-            repository.save_session(
-                str(session.get("account_name") or "闲鱼账号"),
-                str(session.get("account_id") or ""),
-                _cookie_records(client),
-                owner_admin_id,
-            )
-        except XianyuSessionExpired as exc:
-            cleared = _confirm_expired_session(repository, owner_admin_id, exc)
-            errors.append({
-                "owner_admin_id": owner_admin_id,
-                "message": _session_expiry_message(cleared),
-            })
-        except (XianyuUpstreamError, httpx.HTTPError) as exc:
-            errors.append({
-                "owner_admin_id": owner_admin_id,
-                "message": _public_order_error(exc),
-            })
-        finally:
-            await client.aclose()
+                async def enrich_spec(order: dict) -> None:
+                    async with semaphore:
+                        try:
+                            order.update(await _fetch_order_spec(
+                                client,
+                                str(order.get("order_id") or ""),
+                            ))
+                        except (XianyuSessionExpired, XianyuUpstreamError, httpx.HTTPError) as exc:
+                            log.info(
+                                "读取闲鱼订单 %s 规格失败，保留空规格: %s",
+                                order.get("order_id"),
+                                exc,
+                            )
+
+                if orders_needing_spec:
+                    await asyncio.gather(*(enrich_spec(order) for order in orders_needing_spec))
+                matched_orders.extend(owner_orders)
+                if not fetched.get("truncated"):
+                    fully_queried_owner_ids.add(owner_admin_id)
+                session = sessions.get(owner_admin_id) or {}
+                repository.save_session(
+                    str(session.get("account_name") or "闲鱼账号"),
+                    str(session.get("account_id") or ""),
+                    _cookie_records(client),
+                    owner_admin_id,
+                    expected_cookies=cookies,
+                )
+            except XianyuSessionExpired as exc:
+                cleared = _handle_price_session_expiry(repository, owner_admin_id, exc, confirm=True, expected_cookies=cookies)
+                errors.append({
+                    "owner_admin_id": owner_admin_id,
+                    "message": _session_expiry_message(cleared),
+                })
+            except (XianyuUpstreamError, httpx.HTTPError) as exc:
+                errors.append({
+                    "owner_admin_id": owner_admin_id,
+                    "message": _public_order_error(exc),
+                })
+            finally:
+                await client.aclose()
 
     matched_orders.sort(
         key=lambda item: (str(item.get("created_at") or ""), str(item.get("order_id") or "")),
@@ -2153,6 +2819,8 @@ async def xianyu_missing_application_orders(body: dict, request: Request):
             str(application["order_id"]),
         ) not in actual_orders
     ]
+    suggestions, recommended = suggest_links(link_candidates, order_facts, all_missing_orders)
+    visible_keys = {f'{row["owner_admin_id"]}:{row["order_id"]}' for row in missing_orders}
     return {
         "business": business,
         "item_id": item_id,
@@ -2172,10 +2840,64 @@ async def xianyu_missing_application_orders(body: dict, request: Request):
         ],
         "unmatched_application_count": len(unmatched_applications),
         "unmatched_applications": unmatched_applications,
+        "link_candidates": link_candidates,
+        "link_suggestions": {key: value for key, value in suggestions.items() if key in visible_keys},
+        "link_recommendations": {key: value for key, value in recommended.items() if key in visible_keys},
         "queried_owner_ids": owner_ids,
         "errors": errors,
         "truncated": truncated,
     }
+
+
+@router.post("/orders/link-application")
+async def xianyu_link_application_order(body: dict, request: Request):
+    from .. import api as dispatcher
+    from ..cpp_business.router import repository as cpp_repository
+    from .xianyu_application_links import save_link
+    from .xianyu_broadcast import _seller_session
+    from .xianyu_shipping import _get_order
+
+    user = _request_admin(request)
+    business = str(body.get("business") or "")
+    task_id = str(body.get("task_id") or "").strip()
+    primary_id = str(body.get("primary_order_id") or "").strip()
+    order_id = str(body.get("order_id") or "").strip()
+    item_id = str(body.get("item_id") or "").strip()
+    if (business not in {"bilibili", "cpp"} or not task_id or not _ITEM_ID_RE.fullmatch(item_id)
+            or primary_id == order_id or not all(re.fullmatch(r"[0-9]{12,24}", value) for value in (primary_id, order_id))):
+        raise HTTPException(400, "请选择有效的闲鱼订单和已有申请")
+    lookup = cpp_repository.task if business == "cpp" else dispatcher._find_public_task
+    task = await asyncio.to_thread(lookup, task_id)
+    owner = int(task.get("owner_admin_id") or 0)
+    if not owner or not _can_manage_owner(user, owner):
+        raise HTTPException(404, "申请不存在或无权补关联")
+    if _task_xianyu_order_id(task) != primary_id:
+        raise HTTPException(409, "申请的原订单号已变化，请重新查询")
+    repo = _repository_for(user)
+    async with _seller_session(repo, owner) as (client, seller, _):
+        primary = await _get_order(client, primary_id)
+        order = await _get_order(client, order_id)
+    if not primary or not order or order["item_id"] != item_id:
+        raise HTTPException(409, "无法在该申请所属的闲鱼账号中核对两笔订单")
+    if primary["buyer"] != order["buyer"] or not order["buyer"].isdigit() or order["buyer"] in {"0", seller}:
+        raise HTTPException(409, "仅支持补关联同一闲鱼买家的订单")
+    if not primary["purchase_quantity"] or not order["purchase_quantity"]:
+        raise HTTPException(409, "无法核对这两笔闲鱼订单的购买张数")
+
+    def persist():
+        latest = lookup(task_id)
+        if int(latest.get("owner_admin_id") or 0) != owner or _task_xianyu_order_id(latest) != primary_id:
+            raise HTTPException(409, "申请关联已变化，请重新查询")
+        if dispatcher._store is None:
+            raise HTTPException(503, "抢票记录暂不可用")
+        if (dispatcher._store.get_refund_applications([order_id]) or cpp_repository.refund_tasks([order_id])
+                or any(_task_xianyu_order_id(row) == order_id for row in dispatcher._public_task_snapshot())):
+            raise HTTPException(409, "该订单已有申请，请重新查询")
+        return save_link(repo, business=business, task_id=task_id, owner=owner, primary=primary,
+                         order=order, capacity=_application_ticket_count(latest), actor=int(user["id"]))
+
+    saved = await asyncio.to_thread(persist)
+    return {"status": "saved" if saved else "unchanged", "order_id": order_id}
 
 
 @router.post("/orders/prices")
@@ -2189,133 +2911,176 @@ async def xianyu_order_prices(body: dict, request: Request):
     ))
     if len(order_ids) > _MAX_PRICE_ORDER_IDS:
         raise HTTPException(400, f"单次最多查询 {_MAX_PRICE_ORDER_IDS} 个闲鱼订单")
-    if any(not _ORDER_ID_RE.fullmatch(order_id) for order_id in order_ids):
-        raise HTTPException(400, "闲鱼订单号格式不正确")
-    allowed_owners = _visible_success_xianyu_owners(user)
+    business = body.get("business", "bilibili")
+    if business == "cpp":
+        allowed_owners = await asyncio.to_thread(_visible_cpp_success_xianyu_owners, user)
+    elif business == "bilibili":
+        allowed_owners = await asyncio.to_thread(_visible_success_xianyu_owners, user)
+    else:
+        raise HTTPException(400, "票务业务类型不正确")
     if any(order_id not in allowed_owners for order_id in order_ids):
         raise HTTPException(404, "成功订单不存在")
+    # 已授权的历史占位值按行提示，不能让它阻断其他正常订单的整批刷新。
+    invalid_prices = {
+        order_id: _invalid_order_price(order_id)
+        for order_id in order_ids if not _ORDER_ID_RE.fullmatch(order_id)
+    }
+    valid_order_ids = [order_id for order_id in order_ids if order_id not in invalid_prices]
     repository = _repository_for(user)
-    cached = repository.cached_prices(order_ids)
+    cached = repository.cached_prices(valid_order_ids)
     force = body.get("force") is True
     cached_only = body.get("cached_only") is True
     now = int(time.time())
     query_ids = [] if cached_only else [
         order_id
-        for order_id in order_ids
-        if force
-        or order_id not in cached
-        or not str(cached[order_id].get("status_text") or "").strip()
-        or now - int(cached[order_id].get("queried_at") or 0) >= _PRICE_CACHE_SECONDS
+        for order_id in valid_order_ids
+        if force or (
+            now - int(cached.get(order_id, {}).get("query_checked_at") or 0) >= _QUERY_RETRY_SECONDS
+            and (
+                order_id not in cached
+                or cached[order_id].get("error")
+                or cached[order_id].get("quantity_checked") is False
+                or not str(cached[order_id].get("status_text") or "").strip()
+                or now - int(cached[order_id].get("queried_at") or 0) >= _PRICE_CACHE_SECONDS
+            )
+        )
     ]
     grouped_query_ids: dict[int, list[str]] = {}
+    queried_sessions: dict[int, list[dict]] = {}
+    mismatch_errors: dict[str, str] = {}
     for order_id in query_ids:
         grouped_query_ids.setdefault(allowed_owners[order_id], []).append(order_id)
 
     for owner_admin_id, owner_order_ids in grouped_query_ids.items():
-        try:
-            cookies = repository.load_cookies(owner_admin_id)
-        except XianyuSessionExpired as exc:
-            cleared = _handle_price_session_expiry(
-                repository,
-                owner_admin_id,
-                exc,
-                confirm=force,
-            )
-            for order_id in owner_order_ids:
-                existing = cached.get(order_id)
-                cached[order_id] = {
-                    **(existing or {"order_id": order_id, "cached": False}),
-                    "error": _session_expiry_message(cleared),
-                    "stale": bool(existing),
-                }
-            continue
-        if not cookies:
-            for order_id in owner_order_ids:
-                existing = cached.get(order_id)
-                cached[order_id] = {
-                    **(existing or {"order_id": order_id, "cached": False}),
-                    "error": "该订单所属代理尚未扫码登录闲鱼账号",
-                    "stale": bool(existing),
-                }
-            continue
-
-        client = _client_from_cookie_records(cookies)
-        # 同一闲鱼登录态只允许两路查询；不同管理员也逐组处理，避免整体触发风控。
-        semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
-        expiry_error: XianyuSessionExpired | None = None
-        session_cleared = False
-
-        async def fetch(order_id: str) -> tuple[str, dict | Exception]:
-            async with semaphore:
-                try:
-                    return order_id, await _fetch_order_price(client, order_id)
-                except Exception as exc:  # noqa: BLE001 - 每个订单单独降级
-                    return order_id, exc
-
-        try:
-            account = await _verify_account(client)
-            fetched = await asyncio.gather(*(fetch(order_id) for order_id in owner_order_ids))
-            for order_id, value in fetched:
-                if isinstance(value, XianyuSessionExpired):
-                    if expiry_error is None:
-                        expiry_error = value
-                    continue
-                if isinstance(value, Exception):
+        async with _session_operation_lock(repository, owner_admin_id):
+            try:
+                cookies = repository.load_cookies(owner_admin_id)
+            except XianyuSessionExpired as exc:
+                cleared = _handle_price_session_expiry(
+                    repository,
+                    owner_admin_id,
+                    exc,
+                    confirm=force,
+                )
+                for order_id in owner_order_ids:
                     existing = cached.get(order_id)
                     cached[order_id] = {
                         **(existing or {"order_id": order_id, "cached": False}),
-                        "error": _public_order_error(value),
+                        "error": _session_expiry_message(cleared),
                         "stale": bool(existing),
                     }
-                    continue
-                cached[order_id] = repository.save_price(value)
-            if expiry_error is not None:
-                session_cleared = _handle_price_session_expiry(
-                    repository,
-                    owner_admin_id,
-                    expiry_error,
-                    confirm=force,
-                )
-            else:
+                continue
+            if not cookies:
+                for order_id in owner_order_ids:
+                    existing = cached.get(order_id)
+                    cached[order_id] = {
+                        **(existing or {"order_id": order_id, "cached": False}),
+                        "error": "该订单所属代理尚未扫码登录闲鱼账号",
+                        "stale": bool(existing),
+                    }
+                continue
+
+            queried_sessions[owner_admin_id] = cookies
+            client = _client_from_cookie_records(cookies)
+            # 同一闲鱼登录态只允许两路查询；不同管理员也逐组处理，避免整体触发风控。
+            semaphore = asyncio.Semaphore(_PRICE_QUERY_CONCURRENCY)
+            expiry_error: XianyuSessionExpired | None = None
+            session_cleared = False
+
+            async def fetch(order_id: str) -> tuple[str, dict | Exception]:
+                async with semaphore:
+                    try:
+                        return order_id, await _fetch_order_price(client, order_id)
+                    except Exception as exc:  # noqa: BLE001 - 每个订单单独降级
+                        return order_id, exc
+
+            try:
+                account, cookies = await _verify_with_recovery(repository, owner_admin_id, client, cookies)
+                queried_sessions[owner_admin_id] = cookies
+                fetched = await asyncio.gather(*(fetch(order_id) for order_id in owner_order_ids))
+                expired_ids = [order_id for order_id, value in fetched if isinstance(value, XianyuSessionExpired)]
+                if expired_ids:
+                    recovered = await _renew_session_client(repository, owner_admin_id, client, cookies, recovery=True)
+                    if recovered is not None:
+                        account = recovered
+                        cookies = _cookie_records(client)
+                        queried_sessions[owner_admin_id] = cookies
+                        retried = dict(await asyncio.gather(*(fetch(order_id) for order_id in expired_ids)))
+                        fetched = [(order_id, retried.get(order_id, value)) for order_id, value in fetched]
+                    else:
+                        # 恢复在冷却期内时，仍区分账号失效与单个订单接口异常。
+                        account = await _verify_account(client)
+                for order_id, value in fetched:
+                    if isinstance(value, XianyuSessionExpired):
+                        value = XianyuUpstreamError("闲鱼账号验证正常，但该订单暂时无法读取，请稍后重试")
+                    if isinstance(value, Exception):
+                        if isinstance(value, XianyuOrderMismatch):
+                            mismatch_errors[order_id] = str(value)
+                        existing = cached.get(order_id)
+                        cached[order_id] = {
+                            **(existing or {"order_id": order_id, "cached": False}),
+                            "error": _public_order_error(value),
+                            "stale": bool(existing),
+                        }
+                        continue
+                    cached[order_id] = repository.save_price({**value, "verification_owner_id": owner_admin_id})
                 repository.save_session(
                     account["account_name"],
                     account["account_id"],
                     _cookie_records(client),
                     owner_admin_id,
+                    expected_cookies=cookies,
                 )
-        except XianyuSessionExpired as exc:
-            expiry_error = exc
-            session_cleared = _handle_price_session_expiry(
-                repository,
-                owner_admin_id,
-                exc,
-                confirm=force,
-            )
-        except (XianyuUpstreamError, httpx.HTTPError) as exc:
-            for order_id in owner_order_ids:
-                existing = cached.get(order_id)
-                cached[order_id] = {
-                    **(existing or {"order_id": order_id, "cached": False}),
-                    "error": _public_order_error(exc),
-                    "stale": bool(existing),
-                }
-        finally:
-            await client.aclose()
+                queried_sessions[owner_admin_id] = _cookie_records(client)
+            except XianyuSessionExpired as exc:
+                expiry_error = exc
+                session_cleared = _handle_price_session_expiry(
+                    repository,
+                    owner_admin_id,
+                    exc,
+                    confirm=force,
+                    expected_cookies=cookies,
+                )
+            except (XianyuUpstreamError, httpx.HTTPError) as exc:
+                recorder = getattr(repository, "record_session_check", None)
+                if callable(recorder):
+                    recorder(owner_admin_id, "pending", _public_order_error(exc), expected_cookies=cookies)
+                for order_id in owner_order_ids:
+                    existing = cached.get(order_id)
+                    cached[order_id] = {
+                        **(existing or {"order_id": order_id, "cached": False}),
+                        "error": _public_order_error(exc),
+                        "stale": bool(existing),
+                    }
+            finally:
+                await client.aclose()
 
-        if expiry_error is not None:
-            for order_id in owner_order_ids:
-                existing = cached.get(order_id)
-                cached[order_id] = {
-                    **(existing or {"order_id": order_id, "cached": False}),
-                    "error": _session_expiry_message(session_cleared),
-                    "stale": bool(existing),
-                }
-    cached = _effective_prices(repository, cached, order_ids)
+            if expiry_error is not None:
+                for order_id in owner_order_ids:
+                    existing = cached.get(order_id)
+                    cached[order_id] = {
+                        **(existing or {"order_id": order_id, "cached": False}),
+                        "error": _session_expiry_message(session_cleared),
+                        "stale": bool(existing),
+                    }
+    save_error = getattr(repository, "save_query_error", None)
+    if callable(save_error):
+        for order_id in query_ids:
+            if cached.get(order_id, {}).get("error"):
+                owner_admin_id = allowed_owners[order_id]
+                saved = save_error(order_id, cached[order_id]["error"], owner_admin_id=owner_admin_id, expected_cookies=queried_sessions.get(owner_admin_id))
+                if saved:
+                    cached[order_id]["query_checked_at"] = int(time.time())
+                    if order_id in mismatch_errors:
+                        repository.save_revenue_order_issue(owner_admin_id, order_id, mismatch_errors[order_id])
+                else:
+                    cached[order_id] = repository.cached_prices([order_id]).get(order_id, {"order_id": order_id, "cached": False})
+    cached = _effective_prices(repository, cached, valid_order_ids)
+    cached.update(invalid_prices)
     return {
         "session": repository.status(int(user["id"])),
         "orders": [
-            cached.get(order_id)
-            or {"order_id": order_id, "cached": False}
+            {**(cached.get(order_id) or {"order_id": order_id, "cached": False}), "owner_admin_id": allowed_owners[order_id]}
             for order_id in order_ids
         ],
     }
@@ -2338,18 +3103,21 @@ def xianyu_actual_revenue_report(order_id: str, body: dict, request: Request):
     if len(note) > 200:
         raise HTTPException(400, "差异说明不能超过 200 个字符")
     repository = _repository_for(user)
-    evidence_name = os.path.basename(
-        str(body.get("evidence_name") or "实际金额凭证")
-    ).strip()[:120] or "实际金额凭证"
+    evidence_name = ""
+    evidence_mime = ""
+    evidence_content = b""
     if body.get("evidence_data_url"):
+        evidence_name = os.path.basename(
+            str(body.get("evidence_name") or "实际金额凭证")
+        ).strip()[:120] or "实际金额凭证"
         evidence_mime, evidence_content = _decode_evidence_data_url(
             body.get("evidence_data_url")
         )
-    else:
+    elif body.get("evidence_report_id"):
         previous_id = _safe_report_id(body.get("evidence_report_id"))
         previous = repository.actual_report_evidence(previous_id) if previous_id else None
         if not previous or previous["order_id"] != order_id:
-            raise HTTPException(400, "请上传实际金额图片凭证")
+            raise HTTPException(400, "原图片凭证不存在或不属于当前订单，请重新选择图片")
         evidence_mime = previous["evidence_mime"]
         evidence_content = previous["content"]
         evidence_name = previous["evidence_name"]
@@ -2382,6 +3150,74 @@ def xianyu_actual_revenue_report(order_id: str, body: dict, request: Request):
         order_id,
     )
     return {"status": "saved", "report": report, "order": prices[order_id]}
+
+
+@router.post("/orders/correct-id")
+def xianyu_correct_order_id(body: dict, request: Request):
+    """只更正当前活动、代理及选定批次的订单关联，不搬移旧订单金额。"""
+    from .. import api as api_module
+    from ..public_state_repository import JsonPublicTaskRepository
+
+    user = _request_admin(request)
+    old_id = str(body.get("old_order_id") or "").strip()
+    new_id = str(body.get("new_order_id") or "").strip()
+    if not old_id:
+        raise HTTPException(400, "原订单号不能为空")
+    if not re.fullmatch(r"[0-9]{12,24}", new_id):
+        raise HTTPException(400, "请输入 12–24 位数字的闲鱼订单号")
+    try:
+        project_id = int(body.get("project_id") or 0)
+        owner_id = int(body.get("owner_admin_id") or 0)
+        deadline = int(body["deadline"]) if body.get("deadline") is not None else None
+    except (ValueError, TypeError):
+        raise HTTPException(400, "活动或代理参数不正确") from None
+    if project_id <= 0 or owner_id <= 0:
+        raise HTTPException(400, "请选择活动与代理")
+    if not _can_manage_owner(user, owner_id):
+        raise HTTPException(403, "只能修改本人名下订单的订单号")
+    audit = _audit_snapshot_for_user(user, limit=None)
+    applications = [row for row in audit["applications"] if (
+        int(row.get("project_id") or 0) == project_id
+        and int(row.get("owner_admin_id") or 0) == owner_id
+        and str(row.get("xianyu_order_id") or "").strip() == old_id
+        and (deadline is None or round(float(row.get("deadline") or 0)) == deadline)
+    )]
+    allowed = _visible_success_xianyu_owners(user, attempts=audit["results"], applications=applications)
+    task_ids = {row["application_task_id"] for row in applications}
+    if old_id not in allowed and not any(
+        row.get("application_task_id") in task_ids
+        for row in _revenue_success_rows_for_user(user)
+    ):
+        raise HTTPException(404, "当前范围内的成功订单不存在，请刷新后重试")
+    if old_id == new_id:
+        return {"status": "unchanged", "order_id": new_id, "updated_applications": 0}
+    task_ids = sorted(task_ids)
+    store = api_module._store
+    if store is None:
+        raise HTTPException(503, "审计存储暂不可用")
+    try:
+        count = store.correct_application_order_ids(task_ids, old_id, new_id, owner_id)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    if not hasattr(store, "_correct_runtime_order_ids"):
+        # 文件后端用于本地开发；生产 PostgreSQL 已在上面的同一事务内同步。
+        repository = JsonPublicTaskRepository(api_module.PUBLIC_TASKS_PATH)
+        for task_id in task_ids:
+            def update(task):
+                if _task_xianyu_order_id(task) != old_id:
+                    return False
+                task["xianyu_order_id"] = new_id
+                if isinstance(task.get("assign_body"), dict):
+                    task["assign_body"]["xianyu_order_id"] = new_id
+                return True
+            repository.mutate_task(task_id, update)
+    _record_admin_operation(
+        "xianyu_order_id_corrected", label=new_id, owner_admin_id=owner_id,
+        detail=f"管理员 {user['id']} 更正活动 {project_id} 闲鱼订单号 {old_id or '未填写'} → {new_id}，关联 {count} 条申请",
+    )
+    api_module._read_cache.invalidate("audit_snapshot")
+    api_module._read_cache.invalidate("revenue_success")
+    return {"status": "saved", "order_id": new_id, "updated_applications": count}
 
 
 def _authorized_actual_revenue_evidence(report_id: int, request: Request) -> dict:
@@ -2468,4 +3304,15 @@ def xianyu_actual_revenue_remove(order_id: str, request: Request):
     return {"status": "removed", "removed": removed, "order": order}
 
 
+from .xianyu_broadcast import broadcast_router
+from .xianyu_shipping import shipping_router
+from .xianyu_refund import refund_router
+from .xianyu_reviews import review_router
+from .xianyu_revenue_checks import router as revenue_check_router
+
+router.include_router(broadcast_router)
+router.include_router(shipping_router)
+router.include_router(refund_router)
+router.include_router(review_router)
+router.include_router(revenue_check_router)
 register_api_router(router)

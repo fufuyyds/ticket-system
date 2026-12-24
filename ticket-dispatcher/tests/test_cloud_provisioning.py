@@ -378,11 +378,13 @@ def test_activation_reconciler_dispatches_ready_worker_without_wait_thread(
     )
     save_json_file(str(tasks_path), [task])
     monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
-    monkeypatch.setattr(
-        api_mod,
-        "list_workers",
-        lambda: {"cloud-worker-task-ready": {"status": "idle"}},
-    )
+
+    class Heartbeats:
+        def get_workers(self, ids):
+            assert ids == ["cloud-worker-task-ready"]
+            return {ids[0]: {"status": "idle"}}
+
+    monkeypatch.setattr(api_mod, "_bus", Heartbeats())
     dispatched = []
     monkeypatch.setattr(
         api_mod,
@@ -406,7 +408,7 @@ def test_activation_reconciler_replaces_boot_timeout_once(tmp_path, monkeypatch)
     )
     save_json_file(str(tasks_path), [task])
     monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
-    monkeypatch.setattr(api_mod, "list_workers", lambda: {})
+    monkeypatch.setattr(api_mod, "_bus", None)
     monkeypatch.setattr(api_mod, "_bus", None)
     monkeypatch.setattr(api_mod, "_record_admin_operation", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(
@@ -440,7 +442,7 @@ def test_activation_reconciler_releases_second_boot_timeout_without_replacing(
     save_json_file(str(tasks_path), [task])
     released = []
     monkeypatch.setattr(api_mod, "PUBLIC_TASKS_PATH", str(tasks_path))
-    monkeypatch.setattr(api_mod, "list_workers", lambda: {})
+    monkeypatch.setattr(api_mod, "_bus", None)
     monkeypatch.setattr(
         api_mod,
         "_schedule_cloud_instance_release",

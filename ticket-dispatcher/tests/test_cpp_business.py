@@ -729,19 +729,17 @@ def test_cpp_cloud_worker_dispatch_keeps_state_in_cpp_repository(tmp_path, monke
         def start(self):
             self.target(*self.args)
 
-    runtime_stub = SimpleNamespace(
-        account_snapshot=lambda _account_id: {
-            "account_id": account["account_id"], "username": "13800138000",
-            "cookie": {"JSESSIONID": "cpp-private-session"},
-        },
-        event_info=lambda _event_id, _account_ids: {
-            "name": "COMICUPG08",
-            "tickets": [{
-                "ticket_id": "6163", "name": "DAY1 VIP票", "square": "DAY1",
-                "price": 15800, "sale_start": 1786878000000, "realname_auth": True,
-            }],
-        },
-    )
+    cookies = {"JSESSIONID": "cpp-private-session"}
+    repo.set_account_session(account["account_id"], cookies)
+    runtime_stub = CppTicketRuntime(runtime_root=str(tmp_path / "runtime"))
+    runtime_stub.restore_account(account["account_id"], account["phone"], "password", cookies)
+    runtime_stub.event_info = lambda _event_id, _account_ids: {
+        "name": "COMICUPG08",
+        "tickets": [{
+            "ticket_id": "6163", "name": "DAY1 VIP票", "square": "DAY1",
+            "price": 15800, "sale_start": 1786878000000, "realname_auth": True,
+        }],
+    }
     accepted = cloud_execution.start_task(repo, runtime_stub, task, "agent-seven")
 
     assert accepted["status"] == "provision_queued"
@@ -864,6 +862,7 @@ def test_cpp_server_is_not_created_when_worker_config_preflight_fails(tmp_path, 
 
     runtime_stub = SimpleNamespace(
         account_snapshot=lambda _account_id: {"account_id": account["account_id"], "cookie": {}},
+        restore_account=lambda *_args: True,
         event_info=lambda *_args: {"name": "COMICUPG08", "tickets": [{
             "ticket_id": "6163", "name": "DAY1 VIP票", "square": "DAY1",
             "price": 15800, "sale_start": 1786878000000, "realname_auth": True,
@@ -935,13 +934,14 @@ def test_cpp_relaunch_replaces_missing_old_ecs_and_dispatches_to_new_worker(tmp_
         def __init__(self, target, args, **_kwargs): self.target, self.args = target, args
         def start(self): self.target(*self.args)
 
-    runtime_stub = SimpleNamespace(
-        account_snapshot=lambda _id: {"account_id": account["account_id"], "cookie": {"JSESSIONID": "private"}},
-        event_info=lambda *_args: {"name": "COMICUPG08", "tickets": [{
-            "ticket_id": "6163", "name": "DAY1 VIP票", "square": "DAY1",
-            "price": 15800, "sale_start": 1786878000000, "realname_auth": True,
-        }]},
-    )
+    cookies = {"JSESSIONID": "private"}
+    repo.set_account_session(account["account_id"], cookies)
+    runtime_stub = CppTicketRuntime(runtime_root=str(tmp_path / "runtime"))
+    runtime_stub.restore_account(account["account_id"], account["phone"], "password", cookies)
+    runtime_stub.event_info = lambda *_args: {"name": "COMICUPG08", "tickets": [{
+        "ticket_id": "6163", "name": "DAY1 VIP票", "square": "DAY1",
+        "price": 15800, "sale_start": 1786878000000, "realname_auth": True,
+    }]}
     bus = FakeBus()
     accepted = cloud_execution.start_task(repo, runtime_stub, task, "agent-seven")
 
@@ -1055,6 +1055,30 @@ def test_cpp_cloud_instance_stop_and_start_reuses_server_then_redispatches(tmp_p
     assert any(call[0] == "start" for call in calls)
 
 
+@pytest.mark.parametrize(("status", "event_job", "expected"), [
+    ("success", "current-job", "success"),
+    ("failed", "current-job", "failed"),
+    ("terminated", "current-job", "terminated"),
+    ("dispatching", "previous-job", "dispatching"),
+    ("dispatching", "current-job", "running"),
+])
+def test_cpp_replayed_start_does_not_replace_newer_task_state(tmp_path, status, event_job, expected):
+    from src.cpp_business.cloud_execution import handle_worker_event
+
+    repo = CppRepository(str(tmp_path / "cpp-only.db"))
+    account = repo.upsert_account(7, "13800138000", "password")
+    task = repo.create_task(repo.session(repo.create_session(account)), {
+        "event_name": "CPP", "session_name": "首日场", "ticket_name": "普通票",
+    })
+    task_id = task["task_id"]
+    repo.update_task_execution(task_id, status=status, worker_id="cpp-worker", job_id="current-job")
+    assert handle_worker_event(repo, {"type": "job_started", "task_id": task_id,
+                                      "worker_id": "cpp-worker", "job_id": event_job})
+    saved = repo.task(task_id)
+    assert saved["status"] == expected
+    assert saved["job_id"] == "current-job"
+
+
 def test_cpp_worker_result_does_not_write_b_business_state(tmp_path, monkeypatch):
     from src.cpp_business import cloud_execution
     from src.models import AttemptResult
@@ -1092,6 +1116,33 @@ def test_cpp_worker_result_does_not_write_b_business_state(tmp_path, monkeypatch
     assert stored["order_id"] == "CPP-ORDER-1"
     assert stored["cloud"]["released_at"] == 1
     assert released == [(task["task_id"], "job_success")]
+
+
+def test_late_cpp_success_on_released_task_remains_visible_to_refund_checks(tmp_path):
+    from src.cpp_business import cloud_execution
+    from src.models import AttemptResult
+
+    repo = CppRepository(str(tmp_path / "cpp-only.db"))
+    account = repo.upsert_account(7, "13800138000", "password")
+    order = "1234567890123456"
+    task = repo.create_task(repo.session(repo.create_session(account)), {
+        "event_name": "CPP", "session_name": "首日场", "ticket_name": "普通票", "xianyu_order_id": order,
+    })
+    repo.update_task_execution(task["task_id"], status="terminated", worker_id="cpp-cloud-one", job_id="")
+    assert repo.remove_task(task["task_id"])
+    assert not repo.refund_tasks([order])[0]["result_success"]
+
+    result = AttemptResult(
+        job_id="cpp-job-one", task_id=task["task_id"], worker_id="cpp-cloud-one",
+        success=True, order_id="CPP-ORDER-1", reason="ok",
+    )
+    assert cloud_execution.handle_result(repo, result)
+    assert cloud_execution.handle_result(repo, result)
+    archived, = repo.audit_tasks({7})
+    assert archived["status"] == "success" and archived["order_id"] == "CPP-ORDER-1"
+    assert repo.refund_tasks([order])[0]["result_success"]
+    assert sum(row["action"] == "task_success" for row in repo.audits({7})) == 1
+    assert not repo.task(task["task_id"])
 
 
 def test_cpp_releasing_a_successful_task_keeps_the_successful_order(tmp_path, monkeypatch):

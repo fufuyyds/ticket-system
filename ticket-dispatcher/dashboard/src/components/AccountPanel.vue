@@ -1,6 +1,6 @@
 <template>
   <section class="account-page">
-    <PageHeader title="账号管理" :sync-state="pageSyncState" :ready="store.accountDetailsLoaded" :refreshing="refreshingAll" :refresh-description="refreshingAll ? `账号刷新进度 ${refreshAllProgress.completed}/${refreshAllProgress.total}` : ''" @refresh="refreshAllAccounts">
+    <PageHeader title="账号管理" :sync-state="pageSyncState" :ready="store.accountDetailsLoaded" :refreshing="refreshingAll" :refresh-description="refreshingAll ? `登录状态检查进度 ${refreshAllProgress.completed}/${refreshAllProgress.total}` : '批量检查账号 Cookie 是否有效'" @refresh="refreshAllAccounts">
       <a class="btn extension-download" :href="browserExtensionDownloadUrl" download="ticket-bilibili-edge.zip" title="首次下载、解压并在 Edge 加载扩展；允许在 InPrivate 中使用后，点击账号图标打开 B站">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 19h14"/></svg>
         下载 Edge 扩展
@@ -31,7 +31,7 @@
             <span class="activity-copy"><strong>{{ allAccountsActivity.label }}</strong><small>{{ allAccountsActivity.note }}</small></span><b>{{ allAccountsActivity.count }}</b>
           </button>
           <div v-for="activity in campaignActivities" :key="activity.key" class="activity-tree">
-            <div class="activity-tree-row" :class="{ childActive: selectedActivityKey.startsWith(`${activity.key}:`) }">
+            <div class="activity-tree-row" :class="{ childActive: selectedActivityKey.startsWith(`${activity.key}:`) }" @contextmenu="openActivityContextMenu($event, activity)">
               <button class="activity-main" type="button" :class="{ active: selectedActivityKey === activity.key }" :aria-pressed="selectedActivityKey === activity.key" @click="selectActivity(activity)">
                 <span class="activity-icon" :class="activity.tone"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5A2.5 2.5 0 0 1 6.5 5h11A2.5 2.5 0 0 1 20 7.5V9a2 2 0 0 0 0 4v3.5a2.5 2.5 0 0 1-2.5 2.5h-11A2.5 2.5 0 0 1 4 16.5V13a2 2 0 0 0 0-4Z"/></svg></span>
                 <span class="activity-copy"><strong>{{ activity.label }}</strong><small>{{ activity.note }}</small></span><b>{{ activity.count }}</b>
@@ -93,6 +93,8 @@
     </section>
 
     <BilibiliFollowDrawer :open="followOpen" :accounts="followAccounts" :activities="followActivities" :initial-scope="selectedActivityKey" :side="followSide" :trigger="followTrigger" @close="closeFollow" />
+
+    <ActivityContextMenu v-if="activityContextMenu" :key="activityContextMenu.activity.key" :activity="activityContextMenu.activity" :x="activityContextMenu.x" :y="activityContextMenu.y" @close="closeActivityContextMenu" @delete="deleteContextActivity" />
 
     <Transition name="buyer-detail">
       <aside v-if="selectedBuyer" id="buyer-detail-panel" class="buyer-detail-drawer" role="complementary" :class="`side-${buyerDetailSide}`" ref="buyerDetailDrawer" aria-labelledby="buyer-detail-title">
@@ -159,6 +161,7 @@ import { drawerSideFromTrigger, pointerIsOutsideDrawer } from '../drawerInteract
 import UiSelect from './UiSelect.vue'
 import BilibiliFollowDrawer from './BilibiliFollowDrawer.vue'
 import { openAccountWithExtension } from '../edgeBrowserBridge.js'
+import ActivityContextMenu from './ActivityContextMenu.vue'
 
 const store = useSchedulerStore()
 const pageSyncState = computed(() => store.pageSyncState(['accountDetails', 'instances', 'audit'], ['accountRefresh']))
@@ -175,6 +178,8 @@ const followOpen = ref(false)
 const followSide = ref('right')
 const followTrigger = shallowRef(null)
 const expandedActivityKeys = ref(new Set())
+const activityContextMenu = shallowRef(null)
+const deletingActivity = ref(false)
 const cookieStatusFilter = ref('all')
 const currentPage = ref(1)
 const pageSize = ref(20)
@@ -318,6 +323,10 @@ watch(selectedActivityKey, () => {
 watch(pageCount, count => {
   if (currentPage.value > count) currentPage.value = count
 })
+watch(campaignActivities, activities => {
+  if (selectedActivityKey.value.startsWith('project:') && !activities.some(activity => selectedActivityKey.value === activity.key || selectedActivityKey.value.startsWith(`${activity.key}:`))) selectStandaloneActivity('all')
+  if (activityContextMenu.value && !activities.some(activity => activity.key === activityContextMenu.value.activity.key)) closeActivityContextMenu()
+})
 watch(() => store.adminUsers, values => { ownerOptions.value = [...values] })
 
 function accountActivities(account) {
@@ -350,6 +359,47 @@ function selectActivityBatch(activity, batch) {
 function selectStandaloneActivity(activityKey) {
   selectedActivityKey.value = activityKey
   expandedActivityKeys.value = new Set()
+}
+
+function openActivityContextMenu(event, activity) {
+  if (!isSuperAdmin.value || deletingActivity.value) return
+  event.preventDefault()
+  const anchor = event.currentTarget.querySelector('.activity-main') || event.currentTarget
+  const rect = anchor.getBoundingClientRect()
+  activityContextMenu.value = { activity, anchor, x: event.clientX || rect.left + 16, y: event.clientY || rect.bottom }
+}
+
+function closeActivityContextMenu() {
+  const anchor = activityContextMenu.value?.anchor
+  activityContextMenu.value = null
+  anchor?.focus()
+}
+
+async function deleteContextActivity() {
+  const target = activityContextMenu.value
+  if (!target || deletingActivity.value) return
+  closeActivityContextMenu()
+  deletingActivity.value = true
+  let deleted = false
+  try {
+    const preview = await api.previewActivityDeletion(target.activity.projectId)
+    if (!preview.can_delete) {
+      await showNotice(`该活动仍有 ${preview.blocked_tasks.length} 个任务或 Worker 未结束，请先在任务调度中停止任务并释放云服务器。`, { title: '暂时无法删除', tone: 'danger' })
+      return
+    }
+    const counts = preview.counts
+    const confirmed = await confirmAction(`永久删除「${target.activity.label}」在本站的全部信息？包括 ${counts.applications} 条申请、${counts.attempts} 条执行记录、${counts.orders} 笔订单及 ${counts.worker_logs} 行日志，同时移除公开票务和活动归类。账号、登录状态和购买人资料会保留；B站及闲鱼上的真实订单不会取消。此操作无法撤销。`, { title: '删除活动全部信息', confirmText: '永久删除', trigger: target.anchor })
+    if (!confirmed) return
+    const result = await api.deleteActivity(target.activity.projectId, preview.confirmation_token)
+    deleted = true
+    if (selectedActivityKey.value === target.activity.key || selectedActivityKey.value.startsWith(`${target.activity.key}:`)) selectStandaloneActivity('all')
+    await store.refreshAfterActivityDeletion(result.worker_ids || [])
+    await showNotice(`「${target.activity.label}」的活动信息已删除，账号和购买人已保留。`, { title: '删除完成' })
+  } catch (error) {
+    await showNotice(deleted ? `活动已删除，页面刷新失败，请手动刷新：${error.message}` : `删除失败：${error.message || error}`, { title: deleted ? '请刷新页面' : '删除失败', tone: 'danger' })
+  } finally {
+    deletingActivity.value = false
+  }
 }
 
 function accountActivityText(account) {
@@ -461,6 +511,7 @@ onActivated(() => {
   document.addEventListener('pointerdown', onAccountPointerdown, true)
 })
 onDeactivated(() => {
+  closeActivityContextMenu()
   document.removeEventListener('keydown', onAccountKeydown)
   document.removeEventListener('pointerdown', onAccountPointerdown, true)
   if (qrTimer) clearInterval(qrTimer)
@@ -640,6 +691,7 @@ function cookieStateClass(a) {
 }
 const refreshingAll = ref(false)
 const refreshAllProgress = ref({ completed: 0, total: 0 })
+const accountRefreshBatchSize = 200
 const accountActions = ref({})
 const accountFeedback = ref({})
 const accountActionTimers = new Map()
@@ -703,28 +755,43 @@ function runAccountRefresh(accountId) {
 
 async function refreshAllAccounts() {
   if (refreshingAll.value) return
-  const ids = accountList.value.filter(canManageAccount).map(a => a.id)
+  const ids = accountList.value
+    .filter(account => canManageAccount(account) && !accountRefreshInFlight.has(account.id))
+    .map(account => account.id)
+  if (!ids.length) return
+  const userId = auth.state.user?.id
+  const perspective = auth.perspective.value
+  const sameIdentity = () => auth.state.user?.id === userId && auth.perspective.value === perspective
+  let pendingIds = []
   refreshingAll.value = true
   refreshAllProgress.value = { completed: 0, total: ids.length }
-  ids.forEach(id => setAccountAction(id, 'refresh', 'pending', '正在刷新账号...'))
   try {
-    const response = ids.length ? await store.trackPageSync(['accountRefresh'], () => api.accountRefreshAll(ids)) : { results: [] }
-    const resultById = new Map((response.results || []).map(result => [result.account_id, result]))
-    for (const id of ids) {
-      const result = resultById.get(id)
-      if (result?.ok) {
-        setAccountAction(id, 'refresh', 'success', '账号刷新完成')
-      } else {
-        setAccountAction(id, 'refresh', 'error', result?.error || '刷新失败')
+    await store.trackPageSync(['accountRefresh'], async () => {
+      for (let offset = 0; offset < ids.length; offset += accountRefreshBatchSize) {
+        if (!sameIdentity()) return
+        pendingIds = ids.slice(offset, offset + accountRefreshBatchSize)
+        for (const id of pendingIds) setAccountAction(id, 'refresh', 'pending', '正在检查登录状态…')
+        const response = await api.accountRefreshAll(pendingIds)
+        const resultById = new Map((response.results || []).map(result => [result.account_id, result]))
+        for (const id of pendingIds) {
+          const result = resultById.get(id)
+          if (result?.ok) {
+            setAccountAction(id, 'refresh', 'success', 'Cookie 有效')
+          } else {
+            setAccountAction(id, 'refresh', 'error', result?.error || '未返回刷新结果')
+          }
+        }
+        refreshAllProgress.value.completed += pendingIds.length
+        pendingIds = []
       }
-      refreshAllProgress.value = {
-        ...refreshAllProgress.value,
-        completed: refreshAllProgress.value.completed + 1,
-      }
-    }
-    await store.refreshAccountDetails()
+    })
+    if (sameIdentity()) await store.refreshAccountDetails()
   } catch (error) {
-    await showNotice(`全部账号刷新失败：${error?.message || error}`, { title: '刷新失败', tone: 'danger' })
+    for (const id of pendingIds) setAccountAction(id, 'refresh', 'error', '未收到该批刷新结果')
+    if (!sameIdentity()) return
+    const { completed, total } = refreshAllProgress.value
+    if (pendingIds.length && completed) await store.refreshAccountDetails().catch(() => {})
+    await showNotice(`已处理 ${completed}/${total} 个账号。 ${error?.message || error}`, { title: pendingIds.length ? '刷新中断' : '读取刷新结果失败', tone: 'danger' })
   } finally {
     refreshingAll.value = false
   }

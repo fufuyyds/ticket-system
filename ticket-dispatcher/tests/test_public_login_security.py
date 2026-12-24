@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from src import api as api_mod
 from src.admin_auth import AdminAuthService
+from src.public_auth_binding import grant_binding_cookie_name
 from src.rate_limit import PublicRateLimiter
 
 
@@ -91,10 +92,11 @@ def test_authorization_endpoint_sets_binding_cookie_required_by_grant(
 
     assert response.status_code == 200
     assert response.headers["cache-control"] == "no-store"
-    binding = response.cookies.get(api_mod._PUBLIC_AUTH_BINDING_COOKIE)
+    cookie_name = grant_binding_cookie_name(api_mod._PUBLIC_AUTH_BINDING_COOKIE, response.json()["authorization_token"])
+    binding = response.cookies.get(cookie_name)
     assert binding
     owner = api_mod._public_authorization(
         {"authorization_token": response.json()["authorization_token"]},
-        _request({api_mod._PUBLIC_AUTH_BINDING_COOKIE: binding}),
+        _request({cookie_name: binding}),
     )
     assert owner["id"] == 1

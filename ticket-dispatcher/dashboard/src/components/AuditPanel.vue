@@ -74,7 +74,7 @@
 
       <aside class="analytics-side">
         <section class="metric-mosaic" aria-label="当前活动关键指标">
-          <article class="analytics-kpi success"><span class="metric-icon teal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></span><div><small>成功订单</small><strong>{{ currentCampaign.success }}</strong><p>{{ rateText(currentCampaign.successRate) }} / 实际启动</p></div></article>
+          <article class="analytics-kpi success"><span class="metric-icon teal"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg></span><div><small>成功订单</small><strong>{{ currentCampaign.success }}</strong><p :title="currentCampaign.reviewAdjustment?.note || '开票前终止的测试不计入成功率。同票务、同购买人任一账号成功即计成功。'">{{ auditRateText(currentCampaign) }} · {{ currentCampaign.demandSuccess }}/{{ currentCampaign.demandStarted }} {{ currentCampaign.reviewAdjustment ? '组购买人' : '组需求' }}</p></div></article>
           <article class="analytics-kpi"><span class="metric-icon blue"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14v14H5zM9 9h6M9 13h4"/></svg></span><div><small>总抢票申请</small><strong>{{ currentCampaign.applications }}</strong><p>{{ applicationSourceText(currentCampaign) }}</p></div></article>
           <article class="analytics-kpi"><span class="metric-icon violet"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 5 11 7-11 7Z"/></svg></span><div><small>实际启动</small><strong>{{ currentCampaign.started }}</strong><p>{{ percent(currentCampaign.started, currentCampaign.applications) }} 启动进程</p></div></article>
         </section>
@@ -149,6 +149,7 @@
             </div>
             <h2>{{ currentCampaign.title }}</h2>
             <p>{{ campaignSubtitle(currentCampaign) }}</p>
+            <p v-if="currentCampaign.reviewAdjustment">{{ currentCampaign.reviewAdjustment.scopeLabel }} · {{ currentCampaign.reviewAdjustment.note }}</p>
           </div>
           <div class="comparison" :class="currentCampaign.comparison.tone">
             <span>本次结论</span>
@@ -202,7 +203,7 @@
               <span><b>{{ manager.finished }}</b><small>人工终止 {{ manager.terminated }}</small></span>
               <span><b>{{ manager.success }}</b><small>成功订单</small></span>
               <span><b>{{ manager.tickets }}</b><small>成功票数</small></span>
-              <span class="manager-rate"><b>{{ rateText(manager.successRate) }}</b><i><em :style="{ width: rateBarWidth(manager.successRate) }"></em></i></span>
+              <span class="manager-rate" :title="manager.reviewAdjustment ? `${manager.reviewAdjustment.scopeLabel} · ${manager.demandSuccess}/${manager.demandStarted} 组购买人成功` : `${manager.demandSuccess}/${manager.demandStarted} 组需求成功 · 排除开票前终止 ${manager.excludedBeforeOpening} 条`"><b>{{ manager.reviewAdjustment && !manager.demandStarted ? '未参与本次' : auditRateText(manager) }}</b><i><em :style="{ width: rateBarWidth(manager.successRate) }"></em></i></span>
             </button>
           </div>
         </section>
@@ -286,11 +287,15 @@
       </div>
     </section>
 
-    <section v-else class="card audit-empty">
-      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20V10M12 20V4M19 20v-7"/></svg>
-      <h2>暂无可复盘的活动</h2>
-      <p>实际分配抢票任务后，系统会按活动和开抢时间自动形成批次。</p>
-    </section>
+    <ReportState
+      v-else
+      title="活动复盘"
+      :ready="cppAudit ? dataReady : store.auditLoaded"
+      :sync-state="pageSyncState"
+      empty-title="暂无可复盘的活动"
+      empty-hint="分配任务后，系统会按活动和开抢时间汇总记录。"
+      @retry="refreshPage"
+    />
 
     <Transition name="order-detail">
       <aside v-if="drawerOrder" class="order-drawer" role="complementary" :class="`side-${drawerSide}`" ref="orderDrawer" aria-labelledby="order-drawer-title">
@@ -341,6 +346,7 @@
 
 <script setup>
 import PageHeader from './PageHeader.vue'
+import ReportState from './ReportState.vue'
 import { computed, nextTick, onUnmounted, onActivated, onDeactivated, ref, watch } from 'vue'
 import { useSchedulerStore } from '../stores/scheduler'
 import { useAdminAuth } from '../auth'
@@ -546,7 +552,7 @@ const lifecycleStages = computed(() => {
     { label: '抢票申请', value: campaign.applications, ratio: '100%', note: '用户端与管理端提交的全部申请' },
     { label: '进程已启动', value: campaign.started, ratio: percent(campaign.started, campaign.applications), note: 'Worker 返回实际启动证据' },
     { label: '已结束执行', value: campaign.finished, ratio: percent(campaign.finished, campaign.started), note: `成功 ${campaign.success} · 人工终止 ${campaign.terminated}` },
-    { label: '抢票成功', value: campaign.success, ratio: percent(campaign.success, campaign.finished), note: '返回成功结果且已核对到订单号' },
+    { label: '抢票成功', value: campaign.success, ratio: auditRateText(campaign), note: campaign.reviewAdjustment ? `${campaign.reviewAdjustment.scopeLabel} · ${campaign.demandSuccess}/${campaign.demandStarted} 组购买人成功` : `${campaign.demandSuccess}/${campaign.demandStarted} 组需求成功${campaign.excludedBeforeOpening ? ` · 排除开票前终止 ${campaign.excludedBeforeOpening} 条` : ''}` },
   ]
 })
 const orderScopeText = computed(() => {
@@ -718,7 +724,9 @@ function breakdownBarWidth(value) {
   return `${Number(value || 0) / max * 100}%`
 }
 function percent(value, total) { return total ? `${(Number(value || 0) / Number(total) * 100).toFixed(1)}%` : '—' }
-function rateText(value) { return `${(Number(value || 0) * 100).toFixed(1)}%` }
+function auditRateText(entry) {
+  return entry.demandStarted ? `${(entry.successRate * 100).toFixed(1)}%` : '—'
+}
 function applicationSourceText(campaign) {
   return `用户端 ${campaign.userApplications || 0} · 管理端 ${campaign.adminApplications || 0}`
 }
@@ -1237,8 +1245,8 @@ tbody tr:hover td { background:#f8fbff; }
 .pagination { display:flex; align-items:center; gap:7px; }
 .pagination button { min-height:32px; padding:4px 8px; border:1px solid var(--border); border-radius:8px; color:var(--ink); background:#fff; font-size:10px; }
 .pagination button:disabled { opacity:.45; cursor:not-allowed; }
-.orders-empty, .audit-empty { min-height:240px; display:grid; place-items:center; align-content:center; gap:7px; color:var(--muted); text-align:center; }
-.orders-empty svg, .audit-empty svg { width:38px; height:38px; color:var(--subtle); fill:none; stroke:currentColor; stroke-width:1.8; }
+.orders-empty { min-height:240px; display:grid; place-items:center; align-content:center; gap:7px; color:var(--muted); text-align:center; }
+.orders-empty svg { width:38px; height:38px; color:var(--subtle); fill:none; stroke:currentColor; stroke-width:1.8; }
 .orders-empty span { font-size:11px; }
 .order-drawer { position:fixed; top:76px; right:12px; bottom:12px; z-index:70; width:min(470px,calc(100vw - 24px)); display:flex; flex-direction:column; overflow-y:auto; padding:18px; border:1px solid rgba(191,205,231,.86); border-radius:20px; background:rgba(249,251,253,.98); box-shadow:0 24px 64px rgba(17,26,43,.22),0 4px 18px rgba(36,87,214,.08); overscroll-behavior:contain; }
 .order-drawer.side-left { right:auto; left:12px; }

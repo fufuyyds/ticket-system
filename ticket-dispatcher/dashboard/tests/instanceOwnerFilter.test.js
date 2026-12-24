@@ -55,7 +55,7 @@ test('代理选项的申请数跟随当前活动和开抢批次', () => {
 
 test('二级代理只显示自己权限内的申请搜索，不显示代理选择器', () => {
   assert.match(consoleSource, /v-else class="instance-filter-bar instance-search-only"/)
-  assert.match(consoleSource, /当前代理共 \$\{publicTasks\.value\.length\} 条申请/)
+  assert.match(consoleSource, /当前代理共 \$\{displayedPublicTasks\.value\.length\} 条申请/)
   assert.match(consoleSource, /filterInstanceRowsByOwner\([\s\S]*?canViewTeam\.value/)
 })
 

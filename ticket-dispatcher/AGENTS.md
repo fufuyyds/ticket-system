@@ -68,6 +68,8 @@ Key test patterns:
 
 ## Conventions
 
+- 闲鱼相关功能的参考资料见 `docs/research/xianyu-api-references.md`。
+
 - Code comments, logs, and docs are in **Chinese** — match that style.
 - Money is in **分 (cents)**.
 - `config/runtime/{worker_id}/{job_id}/` is per-job working directory (auto-created by Driver).

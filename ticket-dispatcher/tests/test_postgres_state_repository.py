@@ -137,7 +137,7 @@ def test_account_updates_touch_only_target_rows():
     assert "cookie_status" not in repository.get("bili_2")
 
 
-def test_phone_query_uses_index_fields_and_supports_masked_bound_phone():
+def test_phone_query_uses_index_fields_and_excludes_masked_bound_phone():
     repository = PostgresPublicTaskRepository()
     repository.upsert_many([
         {
@@ -162,7 +162,7 @@ def test_phone_query_uses_index_fields_and_supports_masked_bound_phone():
 
     assert [item["task_id"] for item in repository.query_phone(
         "15996816328", {"rejected"}
-    )] == ["masked"]
+    )] == []
     assert [item["task_id"] for item in repository.query_phone(
         "13800000001", {"rejected"}
     )] == ["exact"]

@@ -852,7 +852,7 @@ def test_collector_gives_raw_worker_log_priority_before_order_fallback_release(
         "status": 2,
     }
 
-    collector._stage_or_process_biliticket_order_match(
+    collector._process_biliticket_order_match(
         job.job_id,
         store.get_attempt(job.job_id),
         match,
@@ -1861,3 +1861,91 @@ def test_worker_source_overlay_contains_dispatcher_without_blackbox(tmp_path, mo
         assert not any(name.startswith("worker-deps") for name in names)
     finally:
         os.unlink(archive)
+
+
+def test_order_check_refills_only_due_jobs_and_keeps_retry_interval(tmp_path, monkeypatch):
+    from concurrent.futures import Future
+    from src.bus import InMemoryBus
+    from src.clock import FakeClock
+
+    clock = FakeClock(100)
+    monkeypatch.setattr("src.collector.time", SimpleNamespace(time=clock.now))
+    monkeypatch.setenv("BILITICKET_ORDER_WORKERS", "1")
+    store = Store(str(tmp_path / "scheduler.db"))
+    collector = Collector(bus=InMemoryBus(), store=store, notifier=SimpleNamespace())
+    assert collector._order_max_in_flight == 2
+    submitted = []
+
+    def submit(_verify, attempt, _include_cancelled):
+        submitted.append(attempt["task_id"])
+        return Future()
+
+    monkeypatch.setattr(collector._biliticket_order_pool, "submit", submit)
+    for job_id in ("new", "older", "oldest"):
+        job = _job().model_copy(update={"job_id": job_id, "task_id": job_id})
+        store.record_attempt(job)
+        store.record_result(AttemptResult(job_id=job_id, worker_id=job.worker_id, success=True, ts=99))
+        collector._biliticket_order_pending[job_id] = 1000
+    collector._biliticket_order_next_check.update(new=100, older=99, oldest=98)
+    collector._schedule_biliticket_order_checks()
+    assert submitted == ["oldest", "older"]
+    collector._biliticket_order_futures["older"].set_result(None)
+    clock.advance(0.2)
+    collector._poll_biliticket_order_checks()
+    collector._schedule_biliticket_order_checks()
+    assert submitted == ["oldest", "older", "new"]
+    clock.advance(0.05)
+    collector._biliticket_order_futures["new"].set_result(None)
+    collector._poll_biliticket_order_checks()
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "get_result", lambda *_: pytest.fail("未到重试时间不应读库"))
+        clock.advance(2.9)
+        collector._schedule_biliticket_order_checks()
+    clock.advance(0.2)
+    collector._schedule_biliticket_order_checks()
+    assert submitted == ["oldest", "older", "new", "older"]
+    store.close()
+
+
+@pytest.mark.parametrize("value", ["0", "13", "invalid"])
+def test_invalid_order_worker_setting_keeps_default(monkeypatch, value):
+    from src.collector import _order_workers
+
+    monkeypatch.setenv("BILITICKET_ORDER_WORKERS", value)
+    assert _order_workers() == 6
+
+
+def test_confirmed_matches_share_output_and_heartbeat_reads(tmp_path, monkeypatch):
+    from src.bus import InMemoryBus
+
+    store = Store(str(tmp_path / "scheduler.db"))
+    bus = InMemoryBus()
+    collector = Collector(bus=bus, store=store, notifier=SimpleNamespace())
+    for name in ("first", "second"):
+        job = _job().model_copy(update={"job_id": name, "worker_id": name})
+        store.record_attempt(job)
+        store.mark_attempt_output_complete(name)
+        bus.heartbeat(name, {"status": "busy", "current_job_id": name})
+        collector._process_biliticket_order_match(
+            name, store.get_attempt(name), {"order_id": "order-" + name}, defer=True,
+        )
+
+    reads = []
+    queries = []
+    get_workers = bus.get_workers
+    output_states = store.order_output_states
+    monkeypatch.setattr(bus, "get_workers", lambda ids: reads.append(list(ids)) or get_workers(ids))
+    monkeypatch.setattr(store, "order_output_states", lambda ids: queries.append(list(ids)) or output_states(ids))
+    monkeypatch.setattr(bus, "list_workers", lambda: pytest.fail("不应全量查询心跳"))
+    collector._flush_biliticket_order_confirmed()
+    assert reads == queries == [["first", "second"]]
+    assert set(collector._biliticket_order_confirmed) == {"first", "second"}
+
+    # 完成前不释放，写入失败时保留严格匹配证据供下轮处理。
+    bus.heartbeat("first", {"status": "idle"})
+    attempted = []
+    monkeypatch.setattr(collector, "_save_result", lambda result, **kw: attempted.append(result.job_id) or False)
+    collector._flush_biliticket_order_confirmed()
+    assert attempted == ["first"]
+    assert "first" in collector._biliticket_order_confirmed
+    collector._shutdown()

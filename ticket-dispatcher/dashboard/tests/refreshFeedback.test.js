@@ -42,5 +42,59 @@ test('账号刷新更新账号快照，统计沿用当前活动范围且错误�
   assert.match(refreshAllFn, /await store\.refreshAccountDetails\(\)/)
   assert.match(accounts, /const activityValidCount = computed\(\(\) => activityAccountList\.value\.filter/)
   assert.match(accounts, /const activityInvalidCount = computed\(\(\) => activityAccountList\.value\.filter/)
-  assert.match(refreshAllFn, /showNotice\(`全部账号刷新失败：/)
+  assert.match(refreshAllFn, /showNotice\(`已处理/)
+})
+
+test('全部账号超过接口上限时串行分批，断开后清除失败批次的刷新状态', async () => {
+  const refreshAll = source('AccountPanel').match(/async function refreshAllAccounts\(\) \{[\s\S]*?\n\}/)[0]
+  const accountList = { value: Array.from({ length: 1973 }, (_, index) => ({ id: String(index) })) }
+  const requests = []
+  const actions = new Map()
+  const notices = []
+  const refreshingAll = { value: false }
+  const refreshAllProgress = { value: {} }
+  let accountReads = 0
+  let failBatch = 0
+  const api = {
+    async accountRefreshAll(ids) {
+      requests.push(ids)
+      assert.equal(refreshAllProgress.value.completed, (requests.length - 1) * 200)
+      assert.ok(ids.every(id => actions.get(id) === 'pending'))
+      if (requests.length === failBatch) throw new Error('网络连接不稳定')
+      return { results: ids.map(account_id => ({ account_id, ok: account_id !== '42' })) }
+    },
+  }
+  const store = {
+    trackPageSync: (_, request) => request(),
+    async refreshAccountDetails() { accountReads++ },
+  }
+  const batchSize = Number(source('AccountPanel').match(/const accountRefreshBatchSize = (\d+)/)[1])
+  const deps = {
+    accountList, accountRefreshInFlight: new Map(), accountRefreshBatchSize: batchSize,
+    canManageAccount: () => true, refreshingAll, refreshAllProgress, store, api,
+    auth: { state: { user: { id: 1 } }, perspective: { value: 'root' } },
+    setAccountAction: (id, _, state) => actions.set(id, state),
+    showNotice: async message => { notices.push(message) },
+  }
+  const run = new Function(...Object.keys(deps), `return (${refreshAll})()`)
+
+  await run(...Object.values(deps))
+  assert.deepEqual(requests.map(ids => ids.length), [...Array(9).fill(200), 173])
+  assert.deepEqual(requests.flat(), accountList.value.map(account => account.id))
+  assert.equal(actions.get('42'), 'error')
+  assert.equal(actions.get('1972'), 'success')
+  assert.equal(refreshAllProgress.value.completed, 1973)
+  assert.equal(accountReads, 1)
+
+  requests.length = 0
+  actions.clear()
+  failBatch = 2
+  await run(...Object.values(deps))
+  assert.equal(actions.get('199'), 'success')
+  assert.equal(actions.get('200'), 'error')
+  assert.equal(actions.has('400'), false)
+  assert.equal(requests.length, 2)
+  assert.equal(refreshingAll.value, false)
+  assert.equal(accountReads, 2)
+  assert.match(notices[0], /200\/1973/)
 })

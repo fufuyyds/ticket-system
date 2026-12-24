@@ -32,7 +32,9 @@ test('上号详情支持活动开抢批次多选、代理、商品 ID、规格�
   assert.match(component, /function updateSelectedCampaigns\(nextValues\)/)
   assert.match(component, /v-model="selectedOwner"/)
   assert.match(component, /v-model="selectedStatus"/)
-  assert.match(component, /v-model\.trim="itemId"/)
+  assert.match(component, /<UiSelect\s+v-model="itemId"\s+:options="productOptions"/)
+  assert.doesNotMatch(component, /v-model\.trim="itemId"/)
+  assert.match(component, /api\.xianyuReconciliationProducts\(selectedOwner\.value, force\)/)
   assert.match(component, /v-model="selectedSpecs"/)
   assert.match(component, /:multiple="true"/)
   assert.match(component, /response\.spec_options/)
@@ -56,7 +58,7 @@ test('上号详情在同一列表中标明并联合收集 B站与 CPP 活动批�
   assert.match(component, /Promise\.all\(\[\s*store\.refreshPublicTasks\(\{ force \}\),\s*store\.refreshCpp\(\{ force \}\)/s)
 })
 
-test('商品 ID 输入框缩为单列并与规格筛选和查询按钮并排', () => {
+test('商品下拉框缩为单列并与规格筛选和查询按钮并排', () => {
   const component = source('src/components/XianyuOrderGap.vue')
 
   assert.match(component, /class="filter-field item-field"/)
@@ -117,4 +119,14 @@ test('控制台申请中未匹配实际闲鱼订单的订单号单独标注', ()
   assert.match(component, /application\.business === 'cpp' \? 'CPP账号' : 'B站账号'/)
   assert.match(component, /未匹配本次闲鱼订单/)
   assert.match(component, /可能填错或不属于当前商品、状态/)
+})
+
+test('补关联的候选菜单在弹窗内部，已推荐的申请自动选中', () => {
+  const component = source('src/components/XianyuOrderGap.vue')
+  assert.match(component, /<dialog id="xianyu-order-link-dialog"/)
+  assert.match(component, /menu-target="#xianyu-order-link-dialog"/)
+  assert.match(component, /linkSelection\.value = recommendedLink\.value \|\| ''/)
+  assert.match(component, /v-model="recommendationsOnly"/)
+  assert.match(component, /v-if="recommended"/)
+  assert.match(component, /recommended\.account_label/)
 })

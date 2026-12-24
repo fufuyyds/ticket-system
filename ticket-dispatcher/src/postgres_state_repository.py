@@ -14,7 +14,7 @@ from typing import Callable
 from .state_backend import state_database_url, state_pool_size
 
 
-MAX_PUBLIC_TASKS = 1000
+MAX_PUBLIC_TASKS = 2000
 _POOL_LOCK = threading.Lock()
 _POOL = None
 _POOL_URL = ""
@@ -401,6 +401,10 @@ class PostgresPublicTaskRepository:
             ).fetchall()
         return [deepcopy(row["data"]) for row in rows]
 
+    def task_ids(self) -> set[str]:
+        with _pool().connection() as connection:
+            return {str(row["task_id"]) for row in connection.execute("SELECT task_id FROM runtime_public_tasks").fetchall()}
+
     def account_tasks(self, account_id: str) -> list[dict]:
         with _pool().connection() as connection:
             rows = connection.execute(
@@ -495,14 +499,11 @@ class PostgresPublicTaskRepository:
                 """
                 SELECT data FROM runtime_public_tasks
                 WHERE NOT (status = ANY(%s))
-                  AND (
-                    phone = %s
-                    OR (phone_masked AND %s LIKE translate(phone, '*', '_'))
-                  )
+                  AND phone = %s
                 ORDER BY updated_at DESC, sequence DESC LIMIT %s
                 """,
                 (
-                    list(excluded_statuses), normalized, normalized,
+                    list(excluded_statuses), normalized,
                     max(1, int(limit)),
                 ),
             ).fetchall()
@@ -561,6 +562,41 @@ class PostgresPublicTaskRepository:
 
     def mutate_task(self, task_id: str, mutator: Callable[[dict], bool | None]) -> bool:
         return bool(self._mutate("task_id", task_id, mutator, first_only=True))
+
+    def mutate_tasks(self, task_ids: set[str], mutator: Callable[[dict], bool | None]) -> None:
+        if not task_ids:
+            return
+        _, Jsonb, _ = _imports()
+        with _pool().connection() as connection, connection.transaction():
+            rows = connection.execute(
+                "SELECT task_id,data FROM runtime_public_tasks WHERE task_id=ANY(%s) "
+                "ORDER BY task_id FOR UPDATE", (sorted(task_ids),),
+            ).fetchall()
+            changed = []
+            for row in rows:
+                record = row["data"]
+                if mutator(record):
+                    # 当前仅批量修改云操作与更新时间，其他索引列保持一致。
+                    changed.append((Jsonb(record), _number(record.get("updated_at")), row["task_id"]))
+            if changed:
+                connection.cursor().executemany(
+                    "UPDATE runtime_public_tasks SET data=%s,updated_at=%s WHERE task_id=%s", changed,
+                )
+
+    def pending_cloud_releases(self, limit: int, exclude: set[str]) -> list[dict]:
+        with _pool().connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT data FROM runtime_public_tasks
+                WHERE COALESCE(data->'cloud'->>'instance_id','') <> ''
+                  AND data->'cloud'->>'instance_id' <> ALL(%s)
+                  AND COALESCE(data->'cloud'->>'release_requested_at','0') NOT IN ('','0','0.0')
+                  AND COALESCE(data->'cloud'->>'released_at','0') IN ('','0','0.0')
+                  AND COALESCE(data->'cloud'->>'release_state','') <> 'failed'
+                ORDER BY sequence LIMIT %s
+                """, (sorted(exclude), limit),
+            ).fetchall()
+        return [row["data"] for row in rows]
 
     def mutate_job(self, job_id: str, mutator: Callable[[dict], bool | None]) -> bool:
         return bool(self._mutate("job_id", job_id, mutator, first_only=True))

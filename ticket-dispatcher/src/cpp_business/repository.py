@@ -15,7 +15,9 @@ from typing import Iterator
 
 from Crypto.Cipher import AES
 
+from src.log_pages import read_log_page
 from src.paths import CPP_BUSINESS_DB_PATH, CPP_SECRET_PATH
+from src.booking_demand import booking_demand_key
 
 
 def _json(value) -> str:
@@ -31,6 +33,23 @@ def _decode(value: str | None, fallback):
 
 class CppRepository:
     """把 CPP 全部状态收敛到一份专用数据库。"""
+
+    def activity_deletion_scope(self, key: str) -> dict:
+        from .activity_deletion import scope_for
+        with self.connect() as db:
+            return scope_for(self, db, key)
+
+    def delete_activity_records(self, key: str, token: str) -> dict:
+        from .activity_deletion import delete_records
+        return delete_records(self, key, token)
+
+    def marketplace_order_ids(self) -> set[str]:
+        """跨平台共享闲鱼订单的保护列表，不受列表分页上限影响。"""
+        with self.connect() as db:
+            orders = {str(row[0]).strip() for row in db.execute("SELECT xianyu_order_id FROM cpp_tasks").fetchall()}
+            for row in db.execute("SELECT task_json FROM cpp_task_audit_snapshots").fetchall():
+                orders.add(str(_decode(row[0], {}).get("xianyu_order_id") or "").strip())
+        return orders - {""}
 
     def __init__(self, path: str = CPP_BUSINESS_DB_PATH, *, secret_path: str | None = None):
         self.path = path
@@ -233,6 +252,14 @@ class CppRepository:
                 );
                 """
             )
+            columns = {row["name"] for row in db.execute("PRAGMA table_info(cpp_task_logs)")}
+            if "source_event_uid" not in columns:
+                db.execute("ALTER TABLE cpp_task_logs ADD COLUMN source_event_uid TEXT")
+            if "source_line_index" not in columns:
+                db.execute("ALTER TABLE cpp_task_logs ADD COLUMN source_line_index INTEGER")
+            db.execute("CREATE UNIQUE INDEX IF NOT EXISTS cpp_task_log_source "
+                       "ON cpp_task_logs(source_event_uid, source_line_index) "
+                       "WHERE source_event_uid IS NOT NULL")
             task_columns = {
                 str(row["name"])
                 for row in db.execute("PRAGMA table_info(cpp_tasks)").fetchall()
@@ -243,6 +270,8 @@ class CppRepository:
                 db.execute("ALTER TABLE cpp_tasks ADD COLUMN xianyu_order_id TEXT NOT NULL DEFAULT ''")
             if "buyer_ids_json" not in task_columns:
                 db.execute("ALTER TABLE cpp_tasks ADD COLUMN buyer_ids_json TEXT NOT NULL DEFAULT '[]'")
+            if "demand_key" not in task_columns:
+                db.execute("ALTER TABLE cpp_tasks ADD COLUMN demand_key TEXT NOT NULL DEFAULT ''")
             if "worker_id" not in task_columns:
                 db.execute("ALTER TABLE cpp_tasks ADD COLUMN worker_id TEXT NOT NULL DEFAULT ''")
             if "job_id" not in task_columns:
@@ -425,6 +454,7 @@ class CppRepository:
             str(body.get("sale_time") or "").strip(), max(0, int(body.get("expected_revenue_cents") or 0)),
             str(body.get("xianyu_order_id") or "").strip(),
             now, now,
+            self._demand_key({**body, "owner_admin_id": session["owner_admin_id"], "account_id": session["account_id"]}),
         )
         if not values[5] or not values[6] or not values[7]:
             raise ValueError("请完整填写活动、场次和票档")
@@ -433,8 +463,8 @@ class CppRepository:
                 """INSERT INTO cpp_tasks
                    (task_id, owner_admin_id, account_id, phone, event_id, event_name, session_name,
                     ticket_name, quantity, buyers_json, buyer_ids_json, sale_time, expected_revenue_cents,
-                    xianyu_order_id, status, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)""",
+                    xianyu_order_id, status, created_at, updated_at, demand_key)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)""",
                 values,
             )
         self.audit(session["owner_admin_id"], session["phone"], "task_submitted", "task", task_id, "CPP 用户提交抢票申请")
@@ -501,6 +531,31 @@ class CppRepository:
         item["cloud"] = _decode(item.pop("cloud_json", "{}"), {})
         return item
 
+    def _demand_key(self, task: dict) -> str:
+        selected = {str(value) for value in task.get("buyer_ids") or []}
+        if not selected:
+            return ""
+        account = self.account(str(task.get("account_id") or ""))
+        buyers = [buyer for buyer in account.get("buyers") or [] if str(buyer.get("id")) in selected]
+        if len(buyers) != len(selected):
+            return ""
+        return booking_demand_key(task, buyers, business="cpp")
+
+    def backfill_demand_keys(self) -> int:
+        """为升级前仍保留购买人资料的申请补充不可逆的需求身份。"""
+        changed = 0
+        for task in self.tasks(None, limit=2000):
+            if task.get("demand_key"):
+                continue
+            key = self._demand_key(task)
+            if key:
+                with self._lock, self.connect() as db:
+                    changed += db.execute(
+                        "UPDATE cpp_tasks SET demand_key=? WHERE task_id=? AND demand_key=''",
+                        (key, task["task_id"]),
+                    ).rowcount
+        return changed
+
     def task(self, task_id: str) -> dict:
         with self.connect() as db:
             return self._task(db.execute("SELECT * FROM cpp_tasks WHERE task_id=?", (task_id,)).fetchone())
@@ -531,6 +586,60 @@ class CppRepository:
             db.execute("DELETE FROM cpp_task_logs WHERE task_id=?", (str(task_id),))
             cursor = db.execute("DELETE FROM cpp_tasks WHERE task_id=?", (str(task_id),))
             return bool(cursor.rowcount)
+
+    def record_archived_success(self, task_id: str, worker_id: str, order_id: str, confirmed_at: float) -> None:
+        """释放并归档后仍保存迟到的成功回执，供发货和退款核对。"""
+        with self._lock, self.connect() as db:
+            row = db.execute(
+                "SELECT task_json FROM cpp_task_audit_snapshots WHERE task_id=?", (task_id,),
+            ).fetchone()
+            if not row:
+                return
+            task = _decode(row["task_json"], {})
+            if not task or (task.get("worker_id") and task["worker_id"] != worker_id):
+                return
+            already_succeeded = task.get("status") == "success"
+            current_order = task.get("order_id") or ""
+            if already_succeeded and (current_order or not order_id):
+                return
+            task.update(status="success", order_id=current_order or order_id,
+                        status_message="CPP 抢票成功，结果已补回")
+            db.execute("UPDATE cpp_task_audit_snapshots SET task_json=? WHERE task_id=?", (_json(task), task_id))
+            if not already_succeeded:
+                db.execute(
+                    "INSERT INTO cpp_audit(owner_admin_id,actor,action,target_type,target_id,detail,created_at) "
+                    "VALUES(?,'CPP Worker','task_success','task',?,?,?)",
+                    (task["owner_admin_id"], task_id, order_id, confirmed_at or time.time()),
+                )
+
+    def refund_tasks(self, order_ids: list[str]) -> list[dict]:
+        tasks = []
+        with self.connect() as db:
+            for start in range(0, len(order_ids), 300):
+                batch = order_ids[start:start + 300]
+                placeholders = ",".join("?" for _ in batch)
+                tasks.extend(dict(row) for row in db.execute(
+                    "SELECT task_id,owner_admin_id,xianyu_order_id,event_name,status,order_id "
+                    f"FROM cpp_tasks WHERE TRIM(xianyu_order_id) IN ({placeholders})", batch,
+                ))
+                archived = db.execute(
+                    "SELECT task_json FROM cpp_task_audit_snapshots "
+                    f"WHERE TRIM(json_extract(task_json,'$.xianyu_order_id')) IN ({placeholders})", batch,
+                )
+                tasks.extend(_decode(row["task_json"], {}) for row in archived)
+            task_ids = sorted({task["task_id"] for task in tasks})
+            succeeded = set()
+            for start in range(0, len(task_ids), 300):
+                batch = task_ids[start:start + 300]
+                placeholders = ",".join("?" for _ in batch)
+                succeeded.update(row["target_id"] for row in db.execute(
+                    "SELECT DISTINCT target_id FROM cpp_audit "
+                    f"WHERE target_id IN ({placeholders}) AND target_type='task' "
+                    "AND action='task_success'", batch,
+                ))
+            for task in tasks:
+                task["result_success"] = task["task_id"] in succeeded
+        return tasks
 
     def audit_tasks(self, owner_ids: set[int] | None, limit: int = 2000) -> list[dict]:
         """控制台的在途任务加上删除前冻结的审计事实，互不串到 B 站。"""
@@ -599,6 +708,19 @@ class CppRepository:
         args.append(max(1, min(limit, 2000)))
         with self.connect() as db:
             return [self._task(row) for row in db.execute(query, args).fetchall()]
+
+    def pending_success_releases(self, limit: int = 3) -> list[dict]:
+        """只读取成功后尚未释放的实例，重启时也能继续处理。"""
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT * FROM cpp_tasks WHERE status='success'
+                   AND json_extract(cloud_json,'$.release_reason')='job_success'
+                   AND json_extract(cloud_json,'$.release_state') IN ('pending','retrying')
+                   AND json_extract(cloud_json,'$.instance_id') <> ''
+                   AND NOT coalesce(json_extract(cloud_json,'$.released_at'),0)
+                   ORDER BY updated_at,task_id LIMIT ?""", (limit,),
+            ).fetchall()
+        return [self._task(row) for row in rows]
 
     def tasks_with_statuses(self, statuses: set[str]) -> list[dict]:
         """供CPP独立创建进程扫描状态，不受管理端列表条数限制。"""
@@ -720,6 +842,17 @@ class CppRepository:
             )
         return self.task(task_id)
 
+    def mark_task_job_started(self, task_id: str, job_id: str, worker_id: str) -> None:
+        """只推进当前派发的作业，延迟的启动事件不能覆盖结果或云实例状态。"""
+        if not job_id or not worker_id:
+            return
+        with self._lock, self.connect() as db:
+            db.execute(
+                "UPDATE cpp_tasks SET status='running',status_message=?,updated_at=? "
+                "WHERE task_id=? AND status='dispatching' AND job_id=? AND worker_id=?",
+                ("cppticket 1.0.9 已在 CPP 云服务器启动", time.time(), task_id, job_id, worker_id),
+            )
+
     def update_task_execution(
         self,
         task_id: str,
@@ -791,13 +924,15 @@ class CppRepository:
         buyers = [str(item).strip() for item in (body.get("buyers") or []) if str(item).strip()]
         buyer_ids = [str(item).strip() for item in (body.get("buyer_ids") or []) if str(item).strip()]
         quantity = max(1, min(int(body.get("quantity") or 1), 6))
+        previous = self.task(task_id)
+        demand_key = self._demand_key({**previous, **body}) if previous else ""
         with self._lock, self.connect() as db:
             cursor = db.execute(
                 """UPDATE cpp_tasks SET
                    event_id=?, event_name=?, session_name=?, ticket_name=?,
                    quantity=?, buyers_json=?, buyer_ids_json=?, sale_time=?, expected_revenue_cents=?,
                    xianyu_order_id=?, order_id='', status='pending',
-                   status_message='用户已更新申请，等待审核', updated_at=?
+                   status_message='用户已更新申请，等待审核', updated_at=?, demand_key=?
                    WHERE task_id=?""",
                 (
                     str(body.get("event_id") or "").strip(),
@@ -811,6 +946,7 @@ class CppRepository:
                     max(0, int(body.get("expected_revenue_cents") or 0)),
                     str(body.get("xianyu_order_id") or "").strip(),
                     time.time(),
+                    demand_key,
                     str(task_id),
                 ),
             )
@@ -827,19 +963,28 @@ class CppRepository:
                 (owner_admin_id, actor, action, target_type, target_id, detail, time.time()),
             )
 
-    def append_task_logs(self, task_id: str, account_id: str, lines: list[str]) -> None:
-        """保存 cppticket 原始输出；倒计时折叠只发生在前端显示窗口。"""
-        rows = [str(line).strip() for line in lines if str(line).strip()]
+    def append_task_logs(self, task_id: str, account_id: str, lines: list[str], *,
+                         event_uid=None, ts=None, line_ts=None) -> None:
+        """保留原始输出，同一消息重放时按来源及行序号去重。"""
+        now = ts if ts is not None else time.time()
+        times = line_ts or []
+        rows = [
+            (str(task_id), str(account_id), str(line),
+             times[index] if index < len(times) else now, event_uid, index)
+            for index, line in enumerate(lines) if line != ""
+        ]
         if not rows:
             return
-        now = time.time()
         with self._lock, self.connect() as db:
-            task_key = str(task_id)
-            account_key = str(account_id)
             db.executemany(
-                "INSERT INTO cpp_task_logs(task_id,account_id,line,created_at) VALUES (?,?,?,?)",
-                [(task_key, account_key, line[-4000:], now) for line in rows],
+                "INSERT OR IGNORE INTO cpp_task_logs"
+                "(task_id,account_id,line,created_at,source_event_uid,source_line_index) "
+                "VALUES (?,?,?,?,?,?)", rows,
             )
+
+    def task_log_page(self, task_id: str, **options) -> dict:
+        with self.connect() as db:
+            return read_log_page(db, task_id=task_id, **options)
 
     def account_logs(self, account_id: str, limit: int = 1000) -> list[str]:
         with self.connect() as db:

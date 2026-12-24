@@ -6,6 +6,8 @@ REPO_DIR="${REPO_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 ENV_DIR="${ENV_DIR:-/etc/ticket-dispatcher}"
 ENV_FILE="${ENV_FILE:-$ENV_DIR/api.env}"
 UNIT_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
+CORE_FILE="/etc/systemd/system/${SERVICE_NAME}-core@.service"
+CORE_UNITS=("${SERVICE_NAME}-core@"{results,logs,stream,cloud}".service")
 PROVISIONER_SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}-provisioner.service"
 CPP_PROVISIONER_SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}-cpp-provisioner.service"
 HEALTH_SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}-healthcheck.service"
@@ -21,7 +23,8 @@ if [[ "${1:-}" == "--uninstall" ]]; then
   systemctl disable --now "${SERVICE_NAME}-provisioner.service" 2>/dev/null || true
   systemctl disable --now "${SERVICE_NAME}-cpp-provisioner.service" 2>/dev/null || true
   systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
-  rm -f "$UNIT_FILE" "$PROVISIONER_SERVICE_FILE" "$CPP_PROVISIONER_SERVICE_FILE" "$HEALTH_SERVICE_FILE" "$HEALTH_TIMER_FILE"
+  systemctl disable --now "${CORE_UNITS[@]}" 2>/dev/null || true
+  rm -f "$CORE_FILE" "$UNIT_FILE" "$PROVISIONER_SERVICE_FILE" "$CPP_PROVISIONER_SERVICE_FILE" "$HEALTH_SERVICE_FILE" "$HEALTH_TIMER_FILE"
   systemctl daemon-reload
   echo "Uninstalled ${SERVICE_NAME}. Environment file kept at ${ENV_FILE}."
   exit 0
@@ -65,6 +68,18 @@ else
   echo "Keeping existing $ENV_FILE"
 fi
 
+split=0
+if grep -Eq '^TICKET_SPLIT_SERVICES=1[[:space:]]*$' "$ENV_FILE"; then
+  grep -Eq '^REDIS_HOST=[^[:space:]]+' "$ENV_FILE" || { echo "拆分部署需设置 REDIS_HOST" >&2; exit 1; }
+  split=1
+fi
+
+sed \
+  -e "s|__REPO_DIR__|$REPO_DIR|g" \
+  -e "s|__ENV_FILE__|$ENV_FILE|g" \
+  -e "s|__VENV_PYTHON__|$VENV_PYTHON|g" \
+  "$REPO_DIR/deploy/ticket-dispatcher-core@.service" > "$CORE_FILE"
+
 sed \
   -e "s|__REPO_DIR__|$REPO_DIR|g" \
   -e "s|__ENV_FILE__|$ENV_FILE|g" \
@@ -93,8 +108,15 @@ sed \
   "$REPO_DIR/deploy/ticket-dispatcher-healthcheck.timer" > "$HEALTH_TIMER_FILE"
 
 systemctl daemon-reload
+if [[ "$split" == 0 ]]; then
+  systemctl disable --now "${CORE_UNITS[@]}" 2>/dev/null || true
+fi
 systemctl enable "$SERVICE_NAME"
 systemctl restart "$SERVICE_NAME"
+if [[ "$split" == 1 ]]; then
+  systemctl enable "${CORE_UNITS[@]}"
+  systemctl restart "${CORE_UNITS[@]}"
+fi
 systemctl enable "${SERVICE_NAME}-provisioner.service"
 systemctl restart "${SERVICE_NAME}-provisioner.service"
 systemctl enable "${SERVICE_NAME}-cpp-provisioner.service"

@@ -86,7 +86,16 @@ mv "$STATIC_STAGE" "$STATIC_RELEASE"
 ln -s "$STATIC_RELEASE" "$STATIC_BASE/.current-$$"
 mv -Tf "$STATIC_BASE/.current-$$" "$STATIC_ROOT"
 
+STREAM_PORT=8000
+CLOUD_PORT=8000
+ENV_FILE="${ENV_FILE:-${ENV_DIR:-/etc/ticket-dispatcher}/api.env}"
+if [[ -f "$ENV_FILE" ]] && grep -Eq '^TICKET_SPLIT_SERVICES=1[[:space:]]*$' "$ENV_FILE"; then
+  STREAM_PORT=8011
+  CLOUD_PORT=8012
+fi
 sed \
+  -e "s|__STREAM_PORT__|$STREAM_PORT|g" \
+  -e "s|__CLOUD_PORT__|$CLOUD_PORT|g" \
   -e "s|__SERVER_NAME__|$SERVER_NAME|g" \
   -e "s|__ADMIN_PREFIX__|$ADMIN_PREFIX|g" \
   -e "s|__TLS_CERTIFICATE__|$TLS_CERTIFICATE|g" \

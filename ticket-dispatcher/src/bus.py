@@ -23,6 +23,20 @@ from typing import Optional
 from .models import AttemptResult, ControlSignal, Job
 
 
+def worker_heartbeats(bus, worker_ids) -> dict[str, dict]:
+    """只查本次用到的节点。未升级的传输适配器仍可提供全量列表。"""
+    ids = list(dict.fromkeys(wid for wid in worker_ids if wid))
+    if not ids or bus is None:
+        return {}
+    read = getattr(bus, "get_workers", None)
+    if callable(read):
+        return read(ids)
+    if not callable(getattr(bus, "list_workers", None)):
+        return {}
+    workers = bus.list_workers() or {}
+    return {wid: workers[wid] for wid in ids if wid in workers}
+
+
 class Bus(abc.ABC):
     supports_durable_events = False
 
@@ -193,6 +207,10 @@ class InMemoryBus(Bus):
     def list_workers(self) -> dict:
         with self._lock:
             return dict(self._workers)
+
+    def get_workers(self, worker_ids: list[str]) -> dict[str, dict]:
+        with self._lock:
+            return {wid: dict(self._workers[wid]) for wid in worker_ids if wid in self._workers}
 
     def forget_worker(self, worker_id: str) -> None:
         with self._lock:

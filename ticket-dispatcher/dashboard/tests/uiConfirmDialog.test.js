@@ -31,10 +31,10 @@ test('管理端只挂载一套无全屏遮罩的反馈层', () => {
   assert.match(dialog, /returnFocus = getUiDialogAnchor\(\) \|\| document\.activeElement/)
 })
 
-test('25处操作统一为16个顶部确认气泡和9个顶部Toast', () => {
+test('活动删除沿用顶部确认气泡和操作提示', () => {
   assert.doesNotMatch(businessSources, /\b(?:window\.)?(?:confirm|alert)\s*\(/)
-  assert.equal((businessSources.match(/confirmAction\(/g) || []).length, 16)
-  assert.equal((businessSources.match(/showNotice\(/g) || []).length, 9)
+  assert.equal((businessSources.match(/confirmAction\(/g) || []).length, 17)
+  assert.equal((businessSources.match(/showNotice\(/g) || []).length, 12)
   assert.equal((businessSources.match(/placement: 'bar'/g) || []).length, 0)
   assert.match(dialogService, /uiDialogState\.placement = 'popover'/)
   assert.match(dialog, /class="ui-toast-region"/)

@@ -6,6 +6,7 @@ instances only run a worker that connects back to Redis and consumes one job.
 from __future__ import annotations
 
 import base64
+import fcntl
 import hashlib
 import hmac
 import ipaddress
@@ -42,6 +43,8 @@ _package_cache_locks = {
 }
 _worker_source_cache = ""
 _worker_source_cache_lock = threading.Lock()
+# 下载与阶段上报使用明确的客户端标识，避免默认 urllib 标识被网关误拦。
+_WORKER_HTTP_USER_AGENT = "Ticket-Dispatcher-Worker/1.0"
 
 
 def _env(name: str, default: str = "") -> str:
@@ -492,7 +495,11 @@ def _ufw_rule(action: str, ip: str, port: int) -> dict[str, Any]:
         cmd.append("allow")
     cmd.extend(["from", ip, "to", "any", "port", str(int(port)), "proto", "tcp"])
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        # API 与独立 provisioner 共用同一把锁，避免大量 ufw 进程争用 iptables。
+        fd = os.open("/run/ticket-dispatcher-ufw.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        with os.fdopen(fd) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "ip": ip, "port": port, "error": str(exc)}
     return {
@@ -518,6 +525,36 @@ def _worker_program(value: str) -> str:
     if program not in {"bhyg", "biliticket", "cppticket"}:
         raise ValueError(f"不支持的 Worker program: {program}")
     return program
+
+
+def _pause_worker_auto_updates_script(wait_timeout: int = 300) -> str:
+    """一次性抢票实例在启动 Worker 前暂停自动更新，保留手动维护能力。"""
+    return f"""# 抢票实例通过更新基础镜像维护，运行期间不自动升级或重启。
+install -d -m 0755 /etc/apt/apt.conf.d
+cat >/etc/apt/apt.conf.d/99-ticket-worker-no-auto-updates <<'APTCONF'
+APT::Periodic::Enable "0";
+APT::Periodic::Update-Package-Lists "0";
+APT::Periodic::Download-Upgradeable-Packages "0";
+APT::Periodic::Unattended-Upgrade "0";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Automatic-Reboot-WithUsers "false";
+APTCONF
+# 只立即停止定时器；禁止新更新，但不强杀已开始的 apt/dpkg 事务。
+systemctl mask --now apt-daily.timer apt-daily-upgrade.timer
+systemctl mask apt-daily.service apt-daily-upgrade.service
+worker_update_wait_deadline=$((SECONDS + {max(1, int(wait_timeout))}))
+while :; do
+  worker_update_states="$(systemctl show --property=ActiveState --value apt-daily.service apt-daily-upgrade.service)"
+  if ! printf '%s\\n' "$worker_update_states" | grep -Eq '^(activating|active|deactivating)$'; then
+    break
+  fi
+  if [ "$SECONDS" -ge "$worker_update_wait_deadline" ]; then
+    echo '已有系统自动更新尚未结束，暂不启动抢票 Worker。' >&2
+    exit 1
+  fi
+  sleep 2
+done
+"""
 
 
 def _worker_bootstrap_script(
@@ -569,7 +606,8 @@ test -f ../cppticket1.0.9/analysis/reverse-current/linux/author_domain_block.so"
             "import sys\n"
             "import tarfile\n"
             "import urllib.request\n"
-            "with urllib.request.urlopen(sys.argv[1], timeout=30) as response:\n"
+            f"request = urllib.request.Request(sys.argv[1], headers={{'User-Agent': {_WORKER_HTTP_USER_AGENT!r}}})\n"
+            "with urllib.request.urlopen(request, timeout=30) as response:\n"
             "    payload = response.read()\n"
             "with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as archive:\n"
             "    archive.extractall('/opt/ticket-system')\n"
@@ -608,7 +646,8 @@ test -f ../cppticket1.0.9/analysis/reverse-current/linux/author_domain_block.so"
             "import sys\n"
             "import tarfile\n"
             "import urllib.request\n"
-            "with urllib.request.urlopen(sys.argv[1], timeout=30) as response:\n"
+            f"request = urllib.request.Request(sys.argv[1], headers={{'User-Agent': {_WORKER_HTTP_USER_AGENT!r}}})\n"
+            "with urllib.request.urlopen(request, timeout=30) as response:\n"
             "    payload = response.read()\n"
             "with tarfile.open(fileobj=io.BytesIO(payload), mode='r:gz') as archive:\n"
             "    archive.extractall('/opt/ticket-system')\n"
@@ -623,7 +662,8 @@ test -f ../cppticket1.0.9/analysis/reverse-current/linux/author_domain_block.so"
         source_block = f"""python3 - {_sh_single(bootstrap_url)} <<'PY' | bash
 import sys
 import urllib.request
-with urllib.request.urlopen(sys.argv[1], timeout=30) as response:
+request = urllib.request.Request(sys.argv[1], headers={{"User-Agent": {_WORKER_HTTP_USER_AGENT!r}}})
+with urllib.request.urlopen(request, timeout=30) as response:
     sys.stdout.buffer.write(response.read())
 PY
 """
@@ -658,6 +698,7 @@ PY
     )
     return f"""#!/usr/bin/env bash
 set -euxo pipefail
+{_pause_worker_auto_updates_script(cfg.worker_boot_timeout)}
 mkdir -p /opt
 {source_block}
 {online_bhyg_dependencies}
@@ -739,10 +780,11 @@ def _package_download_block(
 import sys
 import time
 import urllib.request
+request = urllib.request.Request(sys.argv[1], headers={{"User-Agent": {_WORKER_HTTP_USER_AGENT!r}}})
 last_error = None
 for attempt in range(3):
     try:
-        with urllib.request.urlopen(sys.argv[1], timeout=180) as response, open(sys.argv[2], "wb") as output:
+        with urllib.request.urlopen(request, timeout=180) as response, open(sys.argv[2], "wb") as output:
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -765,12 +807,14 @@ import time
 import urllib.request
 
 url, destination, requested_parts = sys.argv[1], sys.argv[2], int(sys.argv[3])
+headers = {{"User-Agent": {_WORKER_HTTP_USER_AGENT!r}}}
 
 def download_single():
     last_error = None
     for attempt in range(3):
         try:
-            with urllib.request.urlopen(url, timeout=180) as response, open(destination, "wb") as output:
+            request = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(request, timeout=180) as response, open(destination, "wb") as output:
                 while True:
                     chunk = response.read(1024 * 1024)
                     if not chunk:
@@ -783,7 +827,7 @@ def download_single():
                 raise
             time.sleep(2)
 
-probe = urllib.request.Request(url, headers={{"Range": "bytes=0-0"}})
+probe = urllib.request.Request(url, headers={{**headers, "Range": "bytes=0-0"}})
 try:
     with urllib.request.urlopen(probe, timeout=180) as response:
         content_range = response.headers.get("Content-Range", "")
@@ -813,7 +857,7 @@ def download_part(part):
         try:
             request = urllib.request.Request(
                 url,
-                headers={{"Range": f"bytes={{start}}-{{end}}"}},
+                headers={{**headers, "Range": f"bytes={{start}}-{{end}}"}},
             )
             with urllib.request.urlopen(request, timeout=180) as response, open(part_path, "wb") as output:
                 if response.status != 206:
@@ -908,7 +952,8 @@ import sys
 import urllib.parse
 import urllib.request
 url = sys.argv[1] + "&stage=" + urllib.parse.quote(sys.argv[2])
-with urllib.request.urlopen(url, timeout=5):
+request = urllib.request.Request(url, headers={{"User-Agent": {_WORKER_HTTP_USER_AGENT!r}}})
+with urllib.request.urlopen(request, timeout=5):
     pass
 PY
 }}

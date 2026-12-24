@@ -8,6 +8,7 @@ from src.cloud import AliyunApiError
 from src.cpp_business.cloud_execution import start_task
 from src.cpp_business.cloud_provisioning import CppCloudProvisioner
 from src.cpp_business.repository import CppRepository
+from src.cpp_business.runtime import CppTicketRuntime
 
 
 class FakeBus:
@@ -52,6 +53,8 @@ def _queued_task(tmp_path):
     repository.set_account_buyers(
         account["account_id"], [{"id": "buyer-one", "name": "甲"}]
     )
+    cookies = {"JSESSIONID": "cpp-session"}
+    repository.set_account_session(account["account_id"], cookies)
     task = repository.create_task(repository.session(repository.create_session(account)), {
         "event_id": "7073",
         "event_name": "COMICUPG08",
@@ -62,23 +65,19 @@ def _queued_task(tmp_path):
         "buyer_ids": ["buyer-one"],
         "sale_time": "1786878000000",
     })
-    runtime = SimpleNamespace(
-        account_snapshot=lambda _account_id: {
-            "account_id": account["account_id"],
-            "cookie": {"JSESSIONID": "cpp-session"},
-        },
-        event_info=lambda *_args: {
-            "name": "COMICUPG08",
-            "tickets": [{
-                "ticket_id": "6163",
-                "name": "DAY1 VIP票",
-                "square": "DAY1",
-                "price": 15800,
-                "sale_start": 1786878000000,
-                "realname_auth": True,
-            }],
-        },
-    )
+    runtime = CppTicketRuntime(runtime_root=str(tmp_path / "api-runtime"))
+    runtime.restore_account(account["account_id"], account["phone"], "password", cookies)
+    runtime.event_info = lambda *_args: {
+        "name": "COMICUPG08",
+        "tickets": [{
+            "ticket_id": "6163",
+            "name": "DAY1 VIP票",
+            "square": "DAY1",
+            "price": 15800,
+            "sale_start": 1786878000000,
+            "realname_auth": True,
+        }],
+    }
     queued = start_task(repository, runtime, task, "agent-seven")
     assert queued["status"] == "provision_queued"
     return repository, runtime, task
@@ -250,3 +249,84 @@ def test_cpp_worker_has_five_minutes_then_only_one_automatic_replacement(
     assert failed["cloud"]["released_at"] == pytest.approx(1_602)
     assert [item[0] for item in created] == ["i-1", "i-2"]
     assert deleted == [("i-1", True), ("i-2", True)]
+
+
+@pytest.mark.parametrize("stage", ["provision", "dispatch"])
+def test_cpp_provisioner_loads_login_saved_after_startup(tmp_path, monkeypatch, stage):
+    """API 后登录/续期的 Cookie 必须跨进程同步到创建和派发两条路径。"""
+    runtime = CppTicketRuntime(runtime_root=str(tmp_path / "isolated-runtime"))
+    repository, api_runtime, task = _queued_task(tmp_path)
+    account = repository.account(task["account_id"])
+    if stage == "dispatch":
+        # 创建时读到的旧会话，随后在 API 中续期。
+        runtime.restore_account(account["account_id"], account["phone"], "password", {
+            "JSESSIONID": "old-session",
+        })
+        repository.update_task_execution(
+            task["task_id"], status="worker_booting",
+            cloud={"instance_id": "i-existing", "program": "cppticket"},
+        )
+    repository.set_account_session(account["account_id"], {"JSESSIONID": "latest-session"})
+    runtime.event_info = api_runtime.event_info
+    bus = FakeBus()
+    created = []
+
+    class FakeClient:
+        config = SimpleNamespace(redis_port=6379, worker_boot_timeout=300)
+
+        def run_worker_instance(self, **kwargs):
+            created.append(kwargs["task_id"])
+            return {"instance_id": "i-new", "public_ip": "203.0.113.9"}
+
+    monkeypatch.setattr(
+        "src.cpp_business.cloud_provisioning.allow_redis_from_ip", lambda *_args: {"ok": True},
+    )
+    provisioner = CppCloudProvisioner(
+        repository=repository, runtime=runtime, bus=bus, concurrency=1,
+        client_factory=FakeClient, run_instances_limiter=FakeLimiter(),
+    )
+    try:
+        if stage == "provision":
+            assert provisioner.provision_task(task["task_id"])["status"] == "worker_booting"
+        assert provisioner.dispatch_task(task["task_id"])["status"] == "dispatching"
+    finally:
+        provisioner.close()
+
+    assert created == ([task["task_id"]] if stage == "provision" else [])
+    assert len(bus.jobs) == 1
+    assert bus.jobs[0].account["cookie"] == {"JSESSIONID": "latest-session"}
+
+
+@pytest.mark.parametrize("stage", ["provision", "dispatch"])
+def test_cpp_provisioner_rejects_cleared_session_even_with_cached_login(tmp_path, stage):
+    """数据库会话已清除时，不得用进程内旧 Cookie 创建 ECS 或派发。"""
+    repository, api_runtime, task = _queued_task(tmp_path)
+    account = repository.account(task["account_id"])
+    runtime = CppTicketRuntime(runtime_root=str(tmp_path / "isolated-runtime"))
+    runtime.restore_account(account["account_id"], account["phone"], "password", {
+        "JSESSIONID": "cached-but-revoked",
+    })
+    runtime.event_info = api_runtime.event_info
+    repository.set_account_session(account["account_id"], {})
+    if stage == "dispatch":
+        repository.update_task_execution(task["task_id"], status="worker_booting")
+    bus = FakeBus()
+    created = []
+
+    class FakeClient:
+        def run_worker_instance(self, **_kwargs):
+            created.append(True)
+            raise AssertionError("失效会话不允许创建付费资源")
+
+    provisioner = CppCloudProvisioner(
+        repository=repository, runtime=runtime, bus=bus, concurrency=1,
+        client_factory=FakeClient, run_instances_limiter=FakeLimiter(),
+    )
+    try:
+        result = getattr(provisioner, f"{stage}_task")(task["task_id"])
+    finally:
+        provisioner.close()
+    assert result["status"] == ("provision_failed" if stage == "provision" else "dispatch_failed")
+    assert "登录状态已失效" in result["status_message"]
+    assert created == []
+    assert bus.jobs == []

@@ -2,8 +2,9 @@
   <section class="revenue-page">
     <PageHeader title="收益看板" :sync-state="pageSyncState" :ready="revenueLoaded" :refreshing="loading" @refresh="refreshRevenue(true)">
       <span
+        v-if="revenueLoaded"
         class="account-status"
-        :class="{ connected: session.connected, reading: !revenueLoaded }"
+        :class="{ connected: sessionConnected }"
         role="status"
         :title="accountConnectionTitle"
         :aria-label="`闲鱼账号状态：${accountConnectionText}`"
@@ -16,7 +17,7 @@
       {{ message }}
     </p>
 
-    <div v-if="campaigns.length" class="revenue-workspace">
+    <div v-if="revenueLoaded && campaigns.length" class="revenue-workspace">
       <aside class="activity-ledger card" aria-label="活动收益账本">
         <div class="activity-ledger-head">
           <div><p class="eyebrow">Campaigns</p><h2>活动分类</h2></div>
@@ -39,7 +40,7 @@
                 </span>
                 <span class="ledger-value">
                   <strong>{{ compactMoney(campaignRevenue(campaign).revenue_cents) }}</strong>
-                  <small :title="`${campaignRevenue(campaign).successful_orders} 笔成功订单`">{{ campaignRevenue(campaign).successful_orders }} 单</small>
+                  <small :title="`${campaignRevenue(campaign).successful_orders} 笔${successLabel}`">{{ campaignRevenue(campaign).successful_orders }} {{ cppRevenue ? '笔' : '单' }}</small>
                 </span>
               </button>
               <button
@@ -84,7 +85,7 @@
           <div class="campaign-total">
             <small>{{ selectedSaleWindow === 'all' ? '活动总收益' : '本批次收益' }}</small>
             <strong>{{ formatMoney(currentSummary.revenue_cents) }}</strong>
-            <span>{{ currentSummary.successful_orders }} 笔成功票务订单</span>
+            <span>{{ currentSummary.successful_orders }} 笔{{ successLabel }}</span>
           </div>
           <div class="campaign-foot">
             <span><i class="check">✓</i>{{ currentSummary.verified_orders }} 笔金额已核对</span>
@@ -105,7 +106,7 @@
               {{ currentSummary.unpriced_orders }} 笔尚未取得金额<span v-if="unpricedRevenueOwnerBreakdown">（{{ unpricedRevenueOwnerBreakdown }}）</span>
             </span>
             <span>{{ managers.length }} 位参与代理</span>
-            <span class="average-copy">平均每笔票务订单 {{ averageOrderRevenue }}</span>
+            <span class="average-copy">{{ cppRevenue ? '平均每笔成功记录' : '平均每笔票务订单' }} {{ averageOrderRevenue }}</span>
           </div>
         </article>
 
@@ -131,9 +132,10 @@
                 class="column-item"
                 :class="{ active: item.id === selectedOwnerId && auth.canViewTeam.value }"
                 :aria-label="`${item.label}，收益 ${formatMoney(item.value)}`"
+                :title="`${item.label} · ${formatMoney(item.value)}`"
                 @click="selectChartItem(item)"
               >
-                <span class="column-value">{{ compactMoney(item.value) }}</span>
+                <span class="column-value" :style="{ '--value-length': compactMoney(item.value).length }">{{ compactMoney(item.value) }}</span>
                 <span class="column-track"><i :style="{ height: barHeight(item.value, primaryChartMax), background: item.color }"></i></span>
                 <strong>{{ item.label }}</strong>
                 <small>{{ item.note }}</small>
@@ -162,7 +164,7 @@
                 <p>贡献 {{ contributionText(selectedManager) }}</p>
               </article>
               <article>
-                <small>成功票务订单</small>
+                <small>{{ successLabel }}</small>
                 <strong>{{ selectedManager?.successful_orders || 0 }}<em> 笔</em></strong>
                 <p>{{ selectedManager?.rows.length || 0 }} 笔闲鱼订单</p>
               </article>
@@ -182,10 +184,11 @@
                 type="button"
                 class="column-item"
                 :class="{ active: item.id === currentCampaign.key }"
-                :aria-label="`${item.label}，收益 ${formatMoney(item.value)}`"
-                @click="selectCampaign(item.id)"
+                :aria-label="`${item.fullTitle}，收益 ${formatMoney(item.value)}`"
+                :title="`${item.fullTitle} · ${formatMoney(item.value)}`"
+                @click="selectCampaign(item.campaign)"
               >
-                <span class="column-value">{{ compactMoney(item.value) }}</span>
+                <span class="column-value" :style="{ '--value-length': compactMoney(item.value).length }">{{ compactMoney(item.value) }}</span>
                 <span class="column-track"><i :style="{ height: barHeight(item.value, managerActivityMax), background: item.color }"></i></span>
                 <strong>{{ item.label }}</strong>
                 <small>{{ item.note }}</small>
@@ -217,7 +220,8 @@
               <span class="manager-copy">
                 <small>收益排名 #{{ manager.rank }}</small>
                 <strong>{{ manager.name }}</strong>
-                <em>{{ manager.successful_orders }} 笔成功票务订单</em>
+                <em>{{ manager.successful_orders }} 笔{{ successLabel }}</em>
+                <em v-if="manager.abnormal_orders" class="manager-abnormal">{{ manager.abnormal_orders }} 笔异常</em>
               </span>
               <span class="manager-revenue">
                 <strong>{{ formatMoney(manager.revenue_cents) }}</strong>
@@ -233,7 +237,7 @@
                 <span class="avatar small" :style="avatarStyle(selectedManager)">{{ ownerInitial(selectedManager) }}</span>
                 <div>
                   <h3>{{ selectedManager?.name || '代理' }}的订单明细</h3>
-                  <p>{{ selectedRows.length }} 笔闲鱼订单 · 合计 {{ formatMoney(selectedManager?.revenue_cents) }}</p>
+                  <p>{{ selectedRows.length }} 笔闲鱼订单 · 合计 {{ formatMoney(selectedManager?.revenue_cents) }}<span v-if="pendingCheckCount"> · {{ pendingCheckCount }} 笔待核实</span></p>
                 </div>
               </div>
               <div class="order-tools">
@@ -242,7 +246,10 @@
                   <input v-model.trim="query" type="search" autocomplete="off" aria-label="搜索订单号或商品">
                   <span v-if="!query" class="order-search-hint" aria-hidden="true">搜索订单号或商品</span>
                 </label>
-                <UiSelect v-model="priceState" :options="priceStateOptions" aria-label="筛选金额状态" :searchable="false" />
+                <div class="order-price-filter">
+                  <UiSelect v-model="priceState" :options="priceStateOptions" aria-label="筛选金额状态" :searchable="false" />
+                </div>
+                <label class="anomaly-filter"><input v-model="onlyAbnormal" type="checkbox">仅看异常订单 <b>{{ abnormalCount }}</b></label>
               </div>
             </div>
 
@@ -256,7 +263,7 @@
                   <strong :title="row.price?.item_title || currentCampaign.title">{{ row.price?.item_title || currentCampaign.title }}</strong>
                   <small>{{ selectedManager?.name || '代理' }}负责 · {{ row.ticket_count }} 张票</small>
                 </span>
-                <span class="strip-id" data-label="闲鱼订单号">
+                <div class="strip-id" data-label="闲鱼订单号">
                   <code v-if="row.xianyu_order_id" :title="row.xianyu_order_id">{{ row.xianyu_order_id }}</code><em v-else>未填写</em>
                   <button
                     v-if="row.xianyu_order_id"
@@ -265,9 +272,24 @@
                     :aria-label="`复制闲鱼订单号 ${row.xianyu_order_id}`"
                     @click="copyOrder(row.xianyu_order_id)"
                   >{{ copiedOrderId === String(row.xianyu_order_id) ? '已复制' : '复制' }}</button>
-                </span>
+                  <button v-if="row.xianyu_order_id && canReportRow()" type="button" class="order-id-edit-button" :aria-label="`修改闲鱼订单号 ${row.xianyu_order_id}`" title="修改订单号" :disabled="orderIdSaving" @click="startOrderIdEdit(row, $event.currentTarget)">
+                    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m16 4 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15Z"/></svg>
+                  </button>
+                  <button v-if="canReviewOrder() && orderCheck(row).fingerprint && (orderCheck(row).reviewed || orderCheck(row).status === 'pending')" type="button" class="order-id-edit-button anomaly-review-icon" :title="orderCheck(row).reviewed ? '撤销异常确认' : '标记无异常'" :aria-label="orderCheck(row).reviewed ? '撤销异常确认' : '标记无异常'" :disabled="reviewSaving" @click="saveOrderReview(row, !orderCheck(row).reviewed)">
+                    <svg v-if="orderCheck(row).reviewed" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5 4 10l5 5M4 10h10a6 6 0 0 1 6 6v2"/></svg>
+                    <svg v-else viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                  </button>
+                  <form v-if="orderIdTarget?.key === row.key" class="order-id-editor" @submit.prevent="saveOrderId" @keydown.esc.prevent.stop="closeOrderIdEdit">
+                    <label :for="`order-id-${index}`">新的闲鱼订单号</label>
+                    <input :id="`order-id-${index}`" :ref="setOrderIdInput" v-model="orderIdDraft" type="text" inputmode="numeric" autocomplete="off" maxlength="24" :disabled="orderIdSaving" :aria-invalid="Boolean(orderIdError)" :aria-describedby="`order-id-hint-${index}${orderIdError ? ` order-id-error-${index}` : ''}`" />
+                    <small :id="`order-id-hint-${index}`">保存后更新当前活动、当前代理{{ selectedSaleWindow === 'all' ? '' : '、当前开抢批次' }}的关联记录，并重新核对金额。</small>
+                    <p v-if="orderIdError" :id="`order-id-error-${index}`" role="alert">{{ orderIdError }}</p>
+                    <span class="order-id-editor-actions"><button type="button" :disabled="orderIdSaving" @click="closeOrderIdEdit">取消</button><button type="submit" :disabled="orderIdSaving">{{ orderIdSaving ? '保存中…' : '保存' }}</button></span>
+                  </form>
+                </div>
                 <span class="strip-ticket" data-label="成功票务订单">
                   <code v-for="orderId in row.bilibili_order_ids" :key="orderId">{{ orderId }}</code>
+                  <small v-if="row.cpp_successes_without_order_id" class="hint">{{ row.cpp_successes_without_order_id }} 笔成功，缺票务单号</small>
                 </span>
                 <span class="strip-time" data-label="核对时间">{{ formatTime(row.price?.queried_at || row.latest_at) }}</span>
                 <span class="strip-income" data-label="订单收益">
@@ -287,12 +309,21 @@
                     {{ canReportRow(row) ? (row.price?.actual_report ? '凭证 / 修改' : '上报') : '查看凭证' }}
                   </button>
                 </span>
-                <span class="order-status" :class="orderStatusFor(row)" data-label="订单状态"><i></i>{{ orderStatusLabel(row) }}</span>
+                <div class="order-state-cell" data-label="订单状态">
+                  <span class="order-status" :class="orderStatusFor(row)" :title="row.price?.error || ''" :aria-label="row.price?.error ? `${orderStatusLabel(row)}：${row.price.error}` : orderStatusLabel(row)"><i></i>{{ orderStatusLabel(row) }}</span>
+                  <div v-if="orderCheck(row).status === 'abnormal'" class="order-anomaly">
+                    <span class="anomaly-badge" :title="orderCheck(row).reasons.join(' · ')" :aria-label="`异常订单：${orderCheck(row).reasons.join(' · ')}`">异常订单</span>
+                    <button v-if="canReviewOrder() && orderCheck(row).fingerprint" class="anomaly-action" type="button" :disabled="reviewSaving" @click="saveOrderReview(row, true)">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>
+                      标记无异常
+                    </button>
+                  </div>
+                </div>
               </article>
             </div>
             <div v-else class="revenue-empty">
               <b>{{ selectedRows.length ? '没有符合筛选条件的订单' : `该代理在${currentScopeName}暂无成功订单` }}</b>
-              <p>{{ selectedRows.length ? '请调整搜索词或金额状态。' : '成功订单产生后会自动出现在这里。' }}</p>
+              <p>{{ selectedRows.length ? '请调整搜索词或订单筛选条件。' : '成功订单产生后会自动出现在这里。' }}</p>
             </div>
           </section>
 
@@ -304,10 +335,15 @@
       </main>
     </div>
 
-    <article v-else class="card revenue-empty page-empty">
-      <b>{{ loading ? '正在读取活动与订单' : '暂时没有可统计的成功订单' }}</b>
-      <p>审计记录中出现带真实票务订单号的成功结果后，会自动按活动汇总到这里。</p>
-    </article>
+    <ReportState
+      v-else
+      title="收益看板"
+      :ready="revenueLoaded"
+      :sync-state="pageSyncState"
+      empty-title="暂无可统计的订单"
+      empty-hint="有成功订单后，系统会按活动汇总收益。"
+      @retry="refreshRevenue(true)"
+    />
 
     <Transition name="actual-revenue">
       <form
@@ -367,7 +403,7 @@
         </label>
 
         <div class="actual-field">
-          <span>图片凭证 <b>*</b></span>
+          <span>图片凭证 <small>选填</small></span>
           <div v-if="evidencePreview" class="evidence-preview-shell">
             <button
               type="button"
@@ -397,7 +433,7 @@
               @change="selectEvidenceImage"
             >
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v5h14v-5"/></svg>
-            <strong>{{ evidenceLoading ? '正在读取凭证' : '选择图片凭证' }}</strong>
+            <strong>{{ evidenceLoading ? '正在读取凭证' : (actualReportReadOnly ? '未上传图片凭证' : '选择图片凭证') }}</strong>
             <small>JPG、PNG 或 WebP，最大 5MB</small>
           </label>
           <div v-if="evidencePreview" class="evidence-meta">
@@ -429,7 +465,7 @@
             @click="removeActualRevenueReport"
           >{{ actualReportSaving ? '正在处理...' : '移除上报' }}</button>
           <button class="btn" type="button" :disabled="actualReportSaving" @click="closeActualRevenueReport">{{ actualReportReadOnly ? '关闭' : '取消' }}</button>
-          <button v-if="!actualReportReadOnly" class="btn primary" type="submit" :disabled="actualReportSaving">
+          <button v-if="!actualReportReadOnly" class="btn primary" type="submit" :disabled="actualReportSaving || evidenceLoading">
             {{ actualReportSaving ? '正在提交...' : (actualRevenueTarget.price?.actual_report ? '保存新记录' : '确认上报') }}
           </button>
         </footer>
@@ -450,6 +486,7 @@
 
 <script setup>
 import PageHeader from './PageHeader.vue'
+import ReportState from './ReportState.vue'
 import { computed, nextTick, onBeforeUnmount, onMounted, onActivated, onDeactivated, ref, watch } from 'vue'
 import { api } from '../api'
 import { useAdminAuth } from '../auth'
@@ -457,6 +494,8 @@ import { confirmAction } from '../uiDialog.js'
 import { drawerSideFromTrigger, pointerIsOutsideDrawer } from '../drawerInteraction.js'
 import { createEvidencePreviewCache } from '../evidencePreviewCache.js'
 import { useSchedulerStore } from '../stores/scheduler'
+import { mergeRevenuePrices, revenueOrderIdsToQuery } from '../revenueRefresh.js'
+import { xianyuSessionLabel, xianyuSessionState } from '../xianyuSession.js'
 import UiSelect from './UiSelect.vue'
 import {
   attachRevenueCampaignPrices,
@@ -475,7 +514,12 @@ const props = defineProps({
 
 const auth = useAdminAuth()
 const store = useSchedulerStore()
-const pageSyncState = computed(() => store.pageSyncState(props.cppRevenue ? ['cpp'] : ['revenue']))
+const revenueSyncPart = props.cppRevenue ? 'cppRevenue' : 'revenue'
+const pageSyncState = computed(() => store.pageSyncState(props.cppRevenue ? ['cpp', revenueSyncPart] : [revenueSyncPart]))
+const successLabel = props.cppRevenue ? '成功记录' : '成功票务订单'
+const cppPrices = ref([])
+const cppSession = ref({ connected: false, account_name: '', verified_at: 0 })
+const cppPricesLoaded = ref(false)
 const loading = ref(false)
 const refreshing = ref(false)
 const message = ref('')
@@ -486,6 +530,10 @@ const expandedCampaignKey = ref('')
 const selectedOwnerId = ref('')
 const query = ref('')
 const priceState = ref('all')
+const onlyAbnormal = ref(false)
+const orderChecks = ref(new Map())
+const reviewSaving = ref(false)
+let checkRequestSequence = 0
 const priceStateOptions = [
   { value: 'all', label: '全部核对状态' },
   { value: 'priced', label: '已核对' },
@@ -495,6 +543,12 @@ const priceStateOptions = [
   { value: 'missing', label: '缺少订单号' },
 ]
 const copiedOrderId = ref('')
+const orderIdTarget = ref(null)
+const orderIdDraft = ref('')
+const orderIdError = ref('')
+const orderIdSaving = ref(false)
+let orderIdInput = null
+let orderIdReturnFocus = null
 const actualRevenueTarget = ref(null)
 const actualRevenueDrawer = ref(null)
 const actualRevenueCloseButton = ref(null)
@@ -522,14 +576,15 @@ const actualReportReadOnly = computed(() => Boolean(actualRevenueTarget.value &&
 
 const managerPalette = ['#3561db', '#12a39a', '#7a61dd', '#db922c', '#db5d73', '#5589c7', '#8b6c4a', '#4f9b64']
 
-const sourceAuditResults = computed(() => props.dataOverride?.auditResults ?? store.auditResults)
-const sourceAuditApplications = computed(() => props.dataOverride?.auditApplications ?? store.auditApplications)
+const sourceAuditResults = computed(() => props.dataOverride?.auditResults ?? store.revenueRows)
+const sourceAuditApplications = computed(() => props.dataOverride?.auditApplications ?? [])
 const baseCampaigns = computed(() => buildRevenueCampaigns(sourceAuditResults.value, sourceAuditApplications.value))
 // 活动聚合同时包含订单行；复用这份结果，避免首屏对同一审计快照重复合并和分组。
 const baseRows = computed(() => baseCampaigns.value.flatMap(campaign => campaign.revenue_rows || []))
-const prices = computed(() => props.dataOverride?.revenuePrices ?? store.revenuePrices)
-const session = computed(() => props.dataOverride?.revenueSession ?? store.revenueSession)
-const revenueLoaded = computed(() => props.dataOverride ? props.dataReady : store.revenueLoaded)
+const prices = computed(() => props.cppRevenue ? cppPrices.value : store.revenuePrices)
+const session = computed(() => props.cppRevenue ? cppSession.value : store.revenueSession)
+const sessionConnected = computed(() => xianyuSessionState(session.value) === 'valid')
+const revenueLoaded = computed(() => props.cppRevenue ? props.dataReady && cppPricesLoaded.value : store.revenueLoaded)
 const campaigns = computed(() => attachRevenueCampaignPrices(baseCampaigns.value, prices.value))
 const currentCampaign = computed(() => campaigns.value.find(item => item.key === selectedCampaignKey.value) || campaigns.value[0] || null)
 const currentBatch = computed(() => {
@@ -545,6 +600,7 @@ const currentCampaignView = computed(() => {
     saleWindows: [currentBatch.value.deadline],
     saleWindowCount: 1,
     revenue_rows: currentBatch.value.revenue_rows,
+    revenue_owner_rows: currentBatch.value.revenue_owner_rows,
   }
 })
 const currentRows = computed(() => currentCampaignView.value?.revenue_rows || [])
@@ -589,7 +645,7 @@ const unpricedRevenueOrderDetails = computed(() => revenueOrderDetails('尚未�
 
 const managers = computed(() => {
   const groups = new Map()
-  for (const row of currentRows.value) {
+  for (const row of currentCampaignView.value?.revenue_owner_rows || []) {
     for (const owner of row.owners || []) {
       const id = String(owner.id)
       if (!groups.has(id)) groups.set(id, { id, name: ownerDisplayName(owner), rows: [] })
@@ -601,6 +657,7 @@ const managers = computed(() => {
     return {
       ...manager,
       ...summary,
+      abnormal_orders: manager.rows.filter(row => orderChecks.value.get(checkKey(currentCampaign.value?.key, manager.id, row.key))?.status === 'abnormal').length,
       color: managerPalette[index % managerPalette.length],
     }
   }).sort((left, right) => right.revenue_cents - left.revenue_cents || right.successful_orders - left.successful_orders || left.name.localeCompare(right.name, 'zh-CN'))
@@ -610,9 +667,21 @@ const managers = computed(() => {
 const visibleManagers = computed(() => auth.canViewTeam.value ? managers.value : managers.value.slice(0, 1))
 const selectedManager = computed(() => managers.value.find(item => item.id === selectedOwnerId.value) || visibleManagers.value[0] || null)
 const selectedRows = computed(() => selectedManager.value?.rows || [])
+function checkKey(campaignKey, ownerId, rowKey) {
+  return JSON.stringify([campaignKey, String(ownerId), rowKey])
+}
+
+function orderCheck(row) {
+  const key = checkKey(currentCampaign.value?.key, selectedManager.value?.id, row.key)
+  return orderChecks.value.get(key) || { status: 'pending', reasons: [] }
+}
+
+const abnormalCount = computed(() => selectedRows.value.filter(row => orderCheck(row).status === 'abnormal').length)
+const pendingCheckCount = computed(() => selectedRows.value.filter(row => orderCheck(row).status === 'pending').length)
 const filteredSelectedRows = computed(() => {
   const keyword = query.value.toLowerCase()
   return selectedRows.value.filter(row => {
+    if (onlyAbnormal.value && orderCheck(row).status !== 'abnormal') return false
     if (priceState.value !== 'all' && revenuePriceState(row) !== priceState.value) return false
     if (!keyword) return true
     return [
@@ -649,10 +718,12 @@ const primaryChartMax = computed(() => Math.max(...primaryChartItems.value.map(i
 const managerActivityItems = computed(() => {
   if (!selectedManager.value) return []
   return campaigns.value.map(campaign => {
-    const rows = campaign.revenue_rows.filter(row => row.owners.some(owner => String(owner.id) === selectedManager.value.id))
+    const rows = campaign.revenue_owner_rows.filter(row => row.owners.some(owner => String(owner.id) === selectedManager.value.id))
     return {
       id: campaign.key,
+      campaign,
       label: shortCampaignTitle(campaign.title),
+      fullTitle: campaign.title,
       value: revenueSummary(rows).revenue_cents,
       color: selectedManager.value.color,
       note: formatShortDate(campaign.deadline || campaign.latestTs),
@@ -664,14 +735,12 @@ const averageOrderRevenue = computed(() => currentSummary.value.successful_order
   ? formatMoney(Math.round(currentSummary.value.revenue_cents / currentSummary.value.successful_orders))
   : '—')
 const accountConnectionText = computed(() => {
-  if (!revenueLoaded.value) return '读取中'
-  if (session.value.connected) return `${session.value.account_name || '账号'} 已连接`
-  return '未连接'
+  if (sessionConnected.value) return `${session.value.account_name || '账号'} 已连接`
+  return xianyuSessionLabel(session.value)
 })
 const accountConnectionTitle = computed(() => {
-  if (!revenueLoaded.value) return '正在读取闲鱼账号连接状态'
-  if (session.value.connected) return `闲鱼账号 ${session.value.account_name || '账号'} 已连接`
-  return '闲鱼账号未连接'
+  if (sessionConnected.value) return `闲鱼账号 ${session.value.account_name || '账号'} 已连接`
+  return session.value.verification_error || `闲鱼账号${xianyuSessionLabel(session.value)}`
 })
 
 watch(campaigns, value => {
@@ -789,8 +858,7 @@ function shortCampaignTitle(title) {
 }
 
 function campaignAccountingState(campaign) {
-  if (props.cppRevenue) return campaignRevenue(campaign).pending_orders ? 'checking' : 'complete'
-  if (!session.value.connected) return 'waiting'
+  if (!sessionConnected.value) return 'waiting'
   return campaignRevenue(campaign).pending_orders ? 'checking' : 'complete'
 }
 
@@ -847,7 +915,7 @@ function closeEvidenceLightbox() {
 }
 
 async function loadExistingEvidence(report) {
-  if (!report?.id) return
+  if (!report?.id || report.evidence_available === false) return
   const reportId = Number(report.id)
   evidenceLoading.value = true
   evidenceReportId.value = reportId
@@ -868,6 +936,7 @@ async function loadExistingEvidence(report) {
 }
 
 function preloadExistingEvidence(row) {
+  if (row?.price?.actual_report?.evidence_available === false) return
   const reportId = Number(row?.price?.actual_report?.id || 0)
   if (!reportId || evidenceCache.peek(reportId)) return
   void evidenceCache.load(
@@ -882,6 +951,49 @@ function canReportRow() {
   if (props.cppRevenue) return false
   return auth.isSuperAdmin.value
     || String(selectedManager.value?.id || '') === String(auth.state.user?.id || '')
+}
+
+function canReviewOrder() {
+  return auth.isSuperAdmin.value || String(selectedManager.value?.id || '') === String(auth.state.user?.id || '')
+}
+
+async function refreshOrderChecks() {
+  const sequence = ++checkRequestSequence
+  try {
+    const result = await api.xianyuRevenueChecks(props.cppRevenue ? 'cpp' : 'bilibili')
+    if (sequence !== checkRequestSequence) return
+    orderChecks.value = new Map((result.checks || []).map(check => [
+      checkKey(check.campaign_key, check.owner_admin_id, check.row_key), check,
+    ]))
+  } catch (error) {
+    if (sequence !== checkRequestSequence) return
+    message.value = `异常订单核对失败：${error.message || error}`
+    messageType.value = 'error'
+  }
+}
+
+async function saveOrderReview(row, normal) {
+  if (reviewSaving.value || !canReviewOrder()) return
+  const check = orderCheck(row)
+  if (!check.fingerprint) return
+  reviewSaving.value = true
+  try {
+    const result = await api.xianyuRevenueReview({
+      business: props.cppRevenue ? 'cpp' : 'bilibili',
+      campaign_key: check.campaign_key, owner_admin_id: check.owner_admin_id,
+      row_key: check.row_key, fingerprint: check.fingerprint, normal,
+    })
+    if (result.check) {
+      checkRequestSequence++
+      orderChecks.value.set(checkKey(check.campaign_key, check.owner_admin_id, check.row_key), result.check)
+    }
+    await refreshOrderChecks()
+  } catch (error) {
+    message.value = error.message || '复核记录保存失败'
+    messageType.value = 'error'
+  } finally {
+    reviewSaving.value = false
+  }
 }
 
 function openActualRevenueReport(row, trigger) {
@@ -978,16 +1090,11 @@ async function selectEvidenceImage(event) {
 
 function clearEvidenceImage() {
   resetEvidenceDraft()
-  evidenceError.value = '请重新选择一张图片凭证。'
 }
 
 async function submitActualRevenueReport() {
-  if (actualReportReadOnly.value) return
+  if (actualReportReadOnly.value || evidenceLoading.value) return
   if (!actualRevenueTarget.value || !validateActualAmount()) return
-  if (!evidenceDataUrl.value && !evidenceReportId.value) {
-    evidenceError.value = '请上传实际金额图片凭证。'
-    return
-  }
   evidenceError.value = ''
   actualReportError.value = ''
   actualReportSaving.value = true
@@ -1043,6 +1150,66 @@ async function removeActualRevenueReport() {
   }
 }
 
+function setOrderIdInput(element) { orderIdInput = element }
+
+function startOrderIdEdit(row, trigger) {
+  if (!canReportRow() || orderIdSaving.value) return
+  orderIdReturnFocus = trigger
+  orderIdTarget.value = {
+    key: row.key,
+    old_order_id: row.xianyu_order_id,
+    project_id: currentCampaign.value.projectId,
+    owner_admin_id: Number(selectedManager.value.id),
+    deadline: selectedSaleWindow.value === 'all' ? null : Number(selectedSaleWindow.value),
+  }
+  orderIdDraft.value = row.xianyu_order_id
+  orderIdError.value = ''
+  nextTick(() => { orderIdInput?.focus(); orderIdInput?.select() })
+}
+
+function closeOrderIdEdit() {
+  if (orderIdSaving.value) return
+  orderIdTarget.value = null
+  orderIdError.value = ''
+  nextTick(() => orderIdReturnFocus?.isConnected && orderIdReturnFocus.focus())
+}
+
+async function saveOrderId() {
+  if (!orderIdTarget.value || orderIdSaving.value) return
+  const newId = orderIdDraft.value.trim()
+  if (!/^[0-9]{12,24}$/.test(newId)) {
+    orderIdError.value = '请输入 12–24 位数字的闲鱼订单号'
+    orderIdInput?.focus()
+    return
+  }
+  const target = orderIdTarget.value
+  orderIdSaving.value = true
+  orderIdError.value = ''
+  try {
+    await api.xianyuCorrectOrderId({ old_order_id: target.old_order_id, project_id: target.project_id, owner_admin_id: target.owner_admin_id, deadline: target.deadline, new_order_id: newId })
+    orderIdTarget.value = null
+    await refreshRevenue(false, { forceAudit: true, orderIds: [newId] })
+    if (messageType.value === 'error' && message.value) {
+      message.value = `订单号已保存；${message.value}`
+    } else {
+      const price = store.revenuePrices.find(item => String(item.order_id) === newId)
+      message.value = price?.error
+        ? `订单号已更新；金额暂未取得：${price.error}`
+        : '订单号已更新，金额与订单状态已重新核对。'
+      messageType.value = 'info'
+    }
+    nextTick(() => document.querySelector(`[aria-label="修改闲鱼订单号 ${newId}"]`)?.focus())
+  } catch (error) {
+    orderIdError.value = error.message || '保存失败，请重试'
+  } finally {
+    orderIdSaving.value = false
+  }
+}
+
+watch([selectedCampaignKey, selectedSaleWindow, selectedOwnerId], () => {
+  if (!orderIdSaving.value) closeOrderIdEdit()
+})
+
 async function copyOrder(value) {
   try {
     const text = String(value || '')
@@ -1086,49 +1253,84 @@ async function queryOrderPrices(allOrderIds, force, cachedOnly = false) {
   const batches = []
   for (let start = 0; start < allOrderIds.length; start += 100) {
     const orderIds = allOrderIds.slice(start, start + 100)
-    batches.push(cachedOnly
+    batches.push(props.cppRevenue
+      ? await api.xianyuOrderPrices(orderIds, force, cachedOnly, 'cpp')
+      : cachedOnly
       ? await api.xianyuOrderPrices(orderIds, force, true)
       : await api.xianyuOrderPrices(orderIds, force))
   }
   return batches
 }
 
-async function refreshRevenue(force = false, { silent = false, cachedOnly = false, forceAudit = force } = {}) {
+async function refreshRevenue(force = false, { silent = false, cachedOnly = false, forceAudit = force, orderIds = null } = {}) {
   if (refreshing.value) return
   refreshing.value = true
   if (!silent) loading.value = true
   if (!silent) message.value = ''
   try {
-    if (props.refreshOverride) {
-      await props.refreshOverride()
-      return
+    if (!props.cppRevenue && !silent) {
+      await store.ensureNavigationParts(['revenue'], { force: true })
     }
-    await store.trackPageSync(['revenue'], async () => {
-      await store.refreshAudit({ force: forceAudit })
-      if (store.dataSync.audit?.error) throw new Error(store.dataSync.audit.error)
-      const allOrderIds = [...new Set(baseRows.value.map(row => row.xianyu_order_id).filter(Boolean))]
-      const sessionResult = await api.xianyuSession()
+    await store.trackPageSync([revenueSyncPart], async () => {
+      if (props.cppRevenue) {
+        if (forceAudit || !props.dataReady) await props.refreshOverride()
+      }
+      const queryRows = props.cppRevenue ? baseRows.value : currentRows.value
+      const allOrderIds = orderIds || [...new Set(queryRows.map(row => row.xianyu_order_id).filter(Boolean))]
       const priceResults = allOrderIds.length ? await queryOrderPrices(allOrderIds, force, cachedOnly) : []
-      store.revenueSession = [...priceResults].reverse().find(result => result.session)?.session || sessionResult
-      store.revenuePrices = priceResults.flatMap(result => Array.isArray(result.orders) ? result.orders : [])
+      const resolvedSession = [...priceResults].reverse().find(result => result.session)?.session || await api.xianyuSession()
+      const resolvedPrices = mergeRevenuePrices(prices.value, priceResults.flatMap(result => Array.isArray(result.orders) ? result.orders : []), { partial: !props.cppRevenue || Boolean(orderIds) })
+      if (props.cppRevenue) {
+        cppSession.value = resolvedSession
+        cppPrices.value = resolvedPrices
+        cppPricesLoaded.value = true
+        return
+      }
+      store.revenueSession = resolvedSession
+      store.revenuePrices = resolvedPrices
       store.revenueLoaded = true
       store.revenueUpdatedAt = Date.now()
       store.persistBusinessSnapshot()
     })
   } catch (error) {
-    message.value = store.revenueLoaded
-      ? `后台刷新失败，正在继续显示上次核对的数据：${error.message || String(error)}`
-      : (error.message || String(error))
-    messageType.value = 'error'
+    // 没有可展示的报表时，由统一状态卡片显示失败原因和重试入口。
+    if (revenueLoaded.value && campaigns.value.length) {
+      message.value = `后台刷新失败，正在继续显示上次核对的数据：${error.message || String(error)}`
+      messageType.value = 'error'
+    }
   } finally {
     refreshing.value = false
     if (!silent) loading.value = false
+    void refreshOrderChecks()
   }
 }
 
+let revenueActive = true
+let revenueQueryTimer = null
+function scheduleRevenueVerification() {
+  if (revenueQueryTimer) clearTimeout(revenueQueryTimer)
+  revenueQueryTimer = null
+  if (!revenueActive || !revenueLoaded.value || refreshing.value) return
+  const now = Date.now() / 1000
+  const queryRows = props.cppRevenue
+    ? baseRows.value
+    : baseRows.value.filter(row => Number(row.latest_at) >= now - 7 * 24 * 60 * 60)
+  const orderIds = revenueOrderIdsToQuery(queryRows, prices.value, now)
+  if (!orderIds.length) return
+  revenueQueryTimer = setTimeout(() => {
+    revenueQueryTimer = null
+    void refreshRevenue(false, { silent: true, forceAudit: false, orderIds })
+  }, 150)
+}
+
+watch([baseRows, prices, revenueLoaded, () => session.value.updated_at], scheduleRevenueVerification)
+watch(baseRows, () => { void refreshOrderChecks() })
+
 onMounted(async () => {
-  if (props.dataOverride) {
-    if (!props.dataReady) await refreshRevenue(false)
+  void refreshOrderChecks()
+  if (props.cppRevenue) {
+    await refreshRevenue(false, { cachedOnly: true })
+    scheduleRevenueVerification()
     return
   }
   if (!revenueLoaded.value) {
@@ -1139,19 +1341,27 @@ onMounted(async () => {
     }
     if (!store.revenueLoaded) await refreshRevenue(false, { cachedOnly: true })
   }
-
+  scheduleRevenueVerification()
 })
 
 onActivated(() => {
+  revenueActive = true
+  void refreshOrderChecks()
+  scheduleRevenueVerification()
   document.addEventListener('keydown', onRevenueKeydown)
   document.addEventListener('pointerdown', onRevenuePointerdown, true)
 })
 onDeactivated(() => {
+  revenueActive = false
+  clearTimeout(revenueQueryTimer)
   document.removeEventListener('keydown', onRevenueKeydown)
   document.removeEventListener('pointerdown', onRevenuePointerdown, true)
 })
 
 onBeforeUnmount(() => {
+  checkRequestSequence++
+  revenueActive = false
+  clearTimeout(revenueQueryTimer)
   document.removeEventListener('keydown', onRevenueKeydown)
   document.removeEventListener('pointerdown', onRevenuePointerdown, true)
   evidenceCache.clear()
@@ -1164,7 +1374,6 @@ onBeforeUnmount(() => {
 @keyframes revenue-spin { to { transform:rotate(360deg); } }
 .account-status { min-width:0; min-height:40px; padding:8px 12px; display:inline-flex; align-items:center; justify-content:center; gap:7px; border:1px solid rgba(185,109,8,.16); border-radius:10px; color:#a56609; background:rgba(255,247,231,.78); font-size:12px; font-weight:700; white-space:nowrap; }
 .account-status.connected { border-color:rgba(15,159,154,.16); color:var(--teal); background:rgba(234,249,248,.78); }
-.account-status.reading { color:var(--muted); background:rgba(255,255,255,.72); }
 .account-status-dot { width:6px; height:6px; flex:0 0 auto; border-radius:50%; background:currentColor; }
 .revenue-message { margin-bottom:12px; padding:8px 11px; border-radius:10px; color:var(--blue); background:var(--soft-blue); font-size:12px; }
 .revenue-message.error { color:var(--danger); background:rgba(169,70,117,.08); }
@@ -1239,23 +1448,24 @@ onBeforeUnmount(() => {
 .headline-metric { min-width:120px; text-align:right; }
 .headline-metric small { display:block; color:#68768d; font-size:12px; font-weight:700; }
 .headline-metric strong { display:block; margin-top:5px; font-size:20px; }
-.vertical-chart { position:relative; height:374px; padding:20px 8px 44px; display:grid; grid-template-columns:repeat(var(--columns),minmax(0,1fr)); gap:clamp(6px,1.2vw,18px); }
-.vertical-chart.compact { height:270px; padding:18px 2px 40px; gap:8px; }
+.vertical-chart { --amount-font-limit:10px; position:relative; height:374px; padding:20px 8px 44px; display:grid; grid-template-columns:repeat(var(--columns),minmax(0,1fr)); gap:clamp(4px,.6vw,10px); }
+.vertical-chart.compact { --amount-font-limit:9px; height:270px; padding:18px 2px 40px; gap:3px; }
 .chart-grid { position:absolute; inset:32px 7px 64px; display:grid; align-content:space-between; pointer-events:none; }
 .chart-grid i { height:1px; background:#e8edf4; }
 .vertical-chart.compact .chart-grid { inset:30px 2px 56px; }
-.column-item { position:relative; z-index:1; min-width:0; height:100%; padding:0; display:grid; grid-template-rows:22px minmax(0,1fr) 22px 15px; justify-items:center; border:0; background:transparent; }
-.column-value { align-self:end; max-width:100%; padding:2px 5px; overflow:hidden; border:1px solid transparent; border-radius:6px; color:#56647a; background:rgba(255,255,255,.84); font-size:12px; font-weight:760; text-overflow:ellipsis; white-space:nowrap; }
+.column-item { position:relative; z-index:1; min-width:0; height:100%; padding:0; display:grid; grid-template-rows:22px minmax(0,1fr) 22px 15px; justify-items:center; border:0; background:transparent; container-type:inline-size; }
+.column-value { align-self:end; max-width:100%; padding:2px 1px; overflow:hidden; border:1px solid transparent; border-radius:6px; color:#56647a; background:rgba(255,255,255,.84); font-size:var(--amount-font-limit); font-size:clamp(7px,calc((100cqi - 4px) / var(--value-length, 8) / .56),var(--amount-font-limit)); font-weight:760; font-variant-numeric:tabular-nums; text-overflow:ellipsis; white-space:nowrap; }
 .column-item:hover .column-value, .column-item.active .column-value { border-color:rgba(49,91,216,.16); color:#234cbc; background:var(--soft-blue); }
 .column-track { width:100%; max-width:60px; height:100%; display:flex; align-items:flex-end; justify-content:center; border-radius:8px 8px 3px 3px; }
 .column-track i { width:58%; min-width:17px; min-height:4px; display:block; border-radius:8px 8px 3px 3px; opacity:.82; box-shadow:0 8px 18px rgba(36,87,214,.12); transition:height .25s ease,opacity .18s ease; }
 .column-item.active .column-track { background:rgba(49,91,216,.035); }
 .column-item:hover .column-track i, .column-item.active .column-track i { opacity:1; }
 .column-item > strong { align-self:end; max-width:100%; overflow:hidden; color:#48556c; font-size:12px; text-overflow:ellipsis; white-space:nowrap; }
-.column-item > small { color:#748198; font-size:12px; white-space:nowrap; }
+.column-item > small { color:#748198; font-size:11px; white-space:nowrap; }
 .vertical-chart.compact .column-track { max-width:46px; }
-.vertical-chart.compact .column-value { padding-inline:3px; font-size:12px; }
+.vertical-chart.compact .column-value { padding-inline:0; }
 .vertical-chart.compact .column-item > strong { font-size:12px; }
+.vertical-chart.compact .column-item > small { font-size:10px; }
 .chart-empty { position:absolute; inset:0; display:grid; place-items:center; color:var(--muted); font-size:12px; }
 .chart-legend { min-height:31px; padding-top:9px; display:flex; align-items:center; justify-content:space-between; border-top:1px dashed var(--border); color:#66748a; font-size:12px; }
 .chart-legend span { display:flex; align-items:center; gap:6px; }
@@ -1282,6 +1492,7 @@ onBeforeUnmount(() => {
 .manager-card { position:relative; min-width:0; min-height:104px; padding:12px 12px 16px; display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:9px; overflow:hidden; border:1px solid var(--border); border-radius:13px; background:#fff; text-align:left; }
 .manager-card:hover { border-color:rgba(49,91,216,.28); }
 .manager-card.active { border-color:rgba(49,91,216,.32); background:linear-gradient(145deg,var(--soft-blue),#fff); box-shadow:inset 3px 0 0 var(--blue); }
+.manager-copy .manager-abnormal { color:var(--danger); font-weight:600; }
 .manager-copy { min-width:0; display:grid; gap:1px; }
 .manager-copy small, .manager-copy em, .manager-revenue small { color:#748198; font-size:12px; line-height:1.35; font-style:normal; }
 .manager-copy strong { font-size:13px; }
@@ -1295,14 +1506,18 @@ onBeforeUnmount(() => {
 .avatar.small { width:42px; height:42px; border-radius:11px; }
 .orders-head h3 { margin-bottom:3px; color:#1f2b42; font-size:18px; line-height:1.35; }
 .orders-head p { color:var(--muted); font-size:12px; line-height:1.45; }
-.order-tools { flex:none; display:flex; gap:10px; }
+.order-tools { flex:0 1 auto; display:flex; flex-wrap:nowrap; align-items:center; justify-content:flex-end; gap:10px; width:min(100%,620px); min-width:0; }
+.anomaly-filter { flex:none; display:inline-flex; align-items:center; gap:6px; min-height:42px; color:var(--ink); font-size:12px; white-space:nowrap; }
+.anomaly-filter input { accent-color:var(--blue); }
+.anomaly-filter b { padding:2px 6px; border-radius:6px; color:var(--danger); background:rgba(169,70,117,.08); }
 .order-search { position:relative; width:300px; min-width:300px; }
 .order-search svg { position:absolute; z-index:2; left:12px; top:12px; width:18px; height:18px; fill:none; stroke:var(--subtle); stroke-width:1.8; pointer-events:none; }
 .order-search input { width:100%; min-width:0; height:42px; padding:0 8px 0 40px; border:1px solid var(--border); border-radius:11px; outline:0; font-size:12px; font-weight: 400; }
 .order-search-hint { position:absolute; z-index:1; top:50%; left:40px; right:8px; overflow:visible; color:var(--subtle); font-size:13px; line-height:1; white-space:nowrap; pointer-events:none; transform:translateY(-50%); }
-.order-tools .ui-select { min-width:148px; min-height:42px; border-color:var(--border); border-radius:11px; background:#fff; font-size:12px; }
+.order-price-filter { flex:0 0 148px; min-width:0; }
+.order-price-filter :deep(.ui-select) { width:100%; min-height:42px; border-color:var(--border); border-radius:11px; background:#fff; font-size:12px; }
 .order-list { overflow:hidden; border:1px solid var(--border); border-radius:14px; background:#fff; }
-.order-list-head, .order-strip { display:grid; grid-template-columns:28px minmax(0,1.28fr) minmax(0,1.05fr) minmax(0,.88fr) 84px 200px 84px; align-items:center; gap:12px; }
+.order-list-head, .order-strip { display:grid; grid-template-columns:28px minmax(0,1.28fr) minmax(0,1.05fr) minmax(0,.88fr) 84px 200px 104px; align-items:center; gap:12px; }
 .order-list-head { min-height:38px; padding:0 12px; color:#68768d; background:#f3f6fa; font-size:12px; font-weight:var(--font-medium); }
 .order-list-head > span:nth-child(6) { text-align:left; }
 .order-strip { min-height:64px; padding:10px 12px; border-top:1px solid var(--line-soft); color:#536078; font-size:13px; line-height:1.45; }
@@ -1312,13 +1527,30 @@ onBeforeUnmount(() => {
 .strip-product { display:grid; gap:3px; }
 .strip-product strong { color:#253249; font-size:13px; line-height:1.45; font-weight:var(--font-semibold); overflow-wrap:anywhere; }
 .strip-product small { color:#6f7c91; font-size:12px; }
-.strip-id { display:flex; align-items:center; gap:4px; }
+.strip-id { display:flex; flex-wrap:wrap; min-width:0; align-items:center; gap:4px; }
 .strip-id code { flex:0 1 auto; }
 .order-strip code { display:block; min-width:0; color:#3f4d66; font-family: var(--font-ui); font-size:13px; line-height:1.5; font-weight:var(--font-medium); font-variant-numeric:tabular-nums; font-feature-settings:"tnum" 1; overflow-wrap:anywhere; }
 .strip-ticket code { color:var(--blue); }
 .strip-id em { color:var(--danger); font-style:normal; }
 .strip-id button { flex:none; min-width:32px; min-height:26px; padding:3px 4px; border:0; border-radius:6px; color:#52637d; background:#eef2f7; font-size:12px; font-weight:var(--font-medium); line-height:1.35; }
 .strip-id button.copied { color:#087d73; background:#e5f7f3; }
+.strip-id .order-id-edit-button { min-width:24px; width:24px; padding:4px; color:var(--blue); background:transparent; }
+.order-id-edit-button svg { display:block; width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; }
+.strip-id .order-id-edit-button:hover { background:var(--soft-blue); }
+.order-id-editor { flex:1 0 100%; display:grid; gap:6px; padding:9px; border:1px solid var(--line-soft); border-radius:8px; background:#f7f9fe; }
+.order-id-editor label { color:var(--ink); font-size:12px; font-weight:var(--font-medium); }
+.order-id-editor input { width:100%; min-width:0; min-height:34px; padding:5px 7px; border:1px solid #c7d6f3; border-radius:6px; font:inherit; font-variant-numeric:tabular-nums; background:white; }
+.order-id-editor input:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+.order-id-editor input[aria-invalid="true"] { border-color:var(--danger); }
+.order-id-editor small { color:var(--muted); font-size:12px; line-height:1.5; }
+.order-id-editor p { margin:0; color:var(--danger); font-size:12px; }
+.order-id-editor-actions { display:flex; justify-content:flex-end; gap:6px; }
+.strip-id .order-id-editor button { min-height:32px; padding:5px 9px; }
+.strip-id .order-id-editor button[type="submit"] { color:white; background:var(--blue); }
+@media (max-width:720px) {
+  .strip-id .order-id-edit-button { width:44px; min-width:44px; min-height:44px; }
+  .strip-id .order-id-editor button, .order-id-editor input { min-height:44px; }
+}
 .strip-time { color:#68768e; font-size:12px; font-variant-numeric:tabular-nums; white-space:nowrap; }
 .strip-income { display:grid; grid-template-columns:minmax(0,1fr) var(--order-action-width); align-items:center; gap:8px; color:#234cbc; font-variant-numeric:tabular-nums; }
 /* 金额与列标题左对齐，来源标签保持固定位置，缺少标签时仍保留位置。 */
@@ -1333,10 +1565,18 @@ onBeforeUnmount(() => {
 .order-status.shipped, .order-status.completed { color:var(--teal); }
 .order-status.pending-ship, .order-status.pending-payment, .order-status.refunding, .order-status.query-pending, .order-status.unknown { color:#a56609; }
 .order-status.refunded, .order-status.closed, .order-status.query-error, .order-status.missing { color:var(--danger); }
+.order-state-cell { min-width:0; display:grid; align-content:center; gap:5px; }
+.order-anomaly { display:grid; justify-items:start; gap:5px; font-size:12px; line-height:1.35; }
+.anomaly-badge { padding:2px 6px; border-radius:6px; color:var(--danger); background:rgba(169,70,117,.08); font-weight:600; white-space:nowrap; }
+.anomaly-action { display:inline-flex; align-items:center; justify-content:center; gap:3px; min-height:26px; padding:3px 5px; border:1px solid #b7cafa; border-radius:6px; background:var(--soft-blue); color:var(--blue); font:inherit; font-size:12px; font-weight:var(--font-medium); white-space:nowrap; cursor:pointer; transition:background .18s ease,border-color .18s ease; }
+.anomaly-action svg { flex:none; width:12px; height:12px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
+.anomaly-action:hover:not(:disabled) { border-color:#8faef4; background:#e2ebff; }
+.anomaly-action:focus-visible { outline:2px solid var(--blue); outline-offset:2px; }
+.anomaly-action:disabled { opacity:.55; cursor:default; }
+.strip-id .anomaly-review-icon { color:var(--muted); }
 .revenue-empty { padding:38px 18px; text-align:center; }
 .revenue-empty b { font-size:13px; }
 .revenue-empty p { margin-top:3px; color:#69768b; font-size:12px; }
-.page-empty { margin-top:12px; }
 .reconciliation-foot { min-height:52px; padding:11px 20px; display:flex; align-items:center; justify-content:space-between; gap:14px; border-top:1px solid var(--border); color:#69768b; background:#f8fafd; font-size:12px; }
 .reconciliation-foot strong { color:var(--ink); font-size:13px; }
 .actual-revenue-drawer { position:fixed; top:76px; right:12px; bottom:12px; z-index:70; width:min(560px,calc(100vw - 24px)); min-height:0; display:grid; grid-template-rows:auto minmax(0,1fr) auto; overflow:hidden; border:1px solid rgba(191,205,231,.86); border-radius:20px; background:rgba(255,255,255,.98); box-shadow:0 24px 64px rgba(17,26,43,.22),0 4px 18px rgba(36,87,214,.08); }
@@ -1423,11 +1663,16 @@ onBeforeUnmount(() => {
 }
 /* 狭窄明细区域收紧固定列与数字字号，仍保留全部横向列。 */
 @container revenue-detail (max-width:960px) {
-  .order-list-head, .order-strip { grid-template-columns:24px minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr) 72px 168px 68px; gap:8px; padding-inline:10px; --order-action-width:72px; }
+  .order-list-head, .order-strip { grid-template-columns:24px minmax(0,1fr) minmax(0,1.2fr) minmax(0,1.2fr) 72px 168px 104px; gap:8px; padding-inline:10px; --order-action-width:72px; }
   .order-strip code, .order-status { font-size:12px; }
   .strip-income { gap:6px; }
   .income-value strong { font-size:14px; }
   .income-report-button { padding-inline:4px; }
+}
+@container revenue-detail (max-width:650px) {
+  .order-tools { width:100%; }
+  .order-search { flex:1 1 300px; min-width:0; }
+  .order-search-hint { overflow:hidden; text-overflow:ellipsis; }
 }
 /* 桌面保留横向表格；仅手机沿用窄屏明细排版。 */
 @media (max-width:720px) {
@@ -1437,8 +1682,10 @@ onBeforeUnmount(() => {
   .order-strip > span, .order-strip > strong { display:grid; gap:3px; }
   .order-strip > span::before, .order-strip > strong::before { content:attr(data-label); color:#6f7c91; font-family:inherit; font-size:12px; font-weight:750; }
   .order-seq { grid-column:1; grid-row:1; }
-  .order-strip > .order-status { grid-column:2; grid-row:1; display:flex; flex-wrap:wrap; justify-content:flex-end; white-space:normal; }
-  .order-status::before { width:100%; text-align:right; }
+  .order-strip > .order-state-cell { grid-column:2; grid-row:1; justify-items:end; white-space:normal; text-align:right; }
+  .order-state-cell::before { content:attr(data-label); color:#6f7c91; font-size:12px; font-weight:750; }
+  .order-state-cell .order-anomaly { justify-items:end; }
+  .order-state-cell .anomaly-action { min-height:44px; }
   .strip-product { grid-column:1/-1; }
   .strip-income::before { text-align:right; }
   .strip-income { grid-template-columns:minmax(0,1fr); }
@@ -1457,13 +1704,12 @@ onBeforeUnmount(() => {
   .campaign-foot .average-copy { display:none; }
   .primary-chart-card, .manager-focus-panel { padding-inline:13px; }
   .chart-head { min-height:92px; }
-  .vertical-chart { height:320px; gap:6px; }
-  .column-value { padding-inline:2px; font-size:12px; }
+  .vertical-chart { height:320px; gap:4px; }
   .manager-focus-head { grid-template-columns:auto minmax(0,1fr); }
   .manager-rank { grid-column:2; justify-self:start; }
   .manager-mosaic { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .orders-head { align-items:stretch; flex-direction:column; }
-  .order-tools { display:grid; grid-template-columns:1fr; }
+  .order-tools { width:100%; }
   .order-search { width:100%; min-width:0; }
   .order-search input { font-size:16px; font-weight: 400; }
   .order-strip { padding:13px; gap:10px 12px; }
@@ -1481,6 +1727,11 @@ onBeforeUnmount(() => {
   .evidence-drawer,.evidence-drawer.side-left { top:auto; right:0; left:0; bottom:0; width:100%; height:90dvh; max-height:90dvh; border-radius:20px 20px 0 0; }
   .evidence-drawer-head,.evidence-drawer-body { padding-inline:16px; }
   .evidence-drawer-enter-from,.evidence-drawer-leave-to,.evidence-drawer.side-left.evidence-drawer-enter-from,.evidence-drawer.side-left.evidence-drawer-leave-to { transform:translateY(28px); opacity:0; }
+}
+
+@media (max-width:480px) {
+  .order-tools { display:grid; grid-template-columns:minmax(0,1fr) auto; }
+  .order-search { grid-column:1/-1; }
 }
 
 @media (prefers-reduced-motion:reduce) {

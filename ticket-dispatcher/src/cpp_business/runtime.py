@@ -650,6 +650,20 @@ class CppTicketRuntime:
             return []
         return [line for line in self._clean(session.output).splitlines()[-200:] if line.strip()]
 
+    def has_running_process(self, account_id: str) -> bool:
+        with self._lock:
+            session = self._accounts.get(account_id)
+            return bool(session and session.process and session.process.poll() is None)
+
+    def clear_idle_output(self, account_ids: list[str]) -> None:
+        """清理已结束活动的进程输出，保留账号、Cookie 和其他活动的输出。"""
+        with self._lock:
+            for account_id in account_ids:
+                session = self._accounts.get(account_id)
+                if session and not self.has_running_process(account_id):
+                    with session.lock:
+                        session.output = ""
+
     def close_account(self, account_id: str) -> None:
         with self._lock:
             session = self._accounts.pop(account_id, None)

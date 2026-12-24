@@ -1,4 +1,5 @@
 import { bilibiliMainOrderStatus } from './bilibiliOrderStatus.js'
+import { auditReviewAdjustment } from './auditReviewAdjustment.js'
 
 function number(value) {
   const parsed = Number(value)
@@ -75,6 +76,7 @@ export function mergeAuditApplicationRows(attemptRows, applicationRows) {
       account_id: application.account_id || attempt.account_id,
       account_label: application.account_label || attempt.account_label,
       xianyu_order_id: application.xianyu_order_id || attempt.xianyu_order_id || '',
+      demand_key: application.demand_key || attempt.demand_key || '',
       owner_admin_id: application.owner_admin_id ?? attempt.owner_admin_id,
       owner_admin_name: application.owner_admin_name || attempt.owner_admin_name,
       buyer_names: list(application.buyer_names).length
@@ -102,6 +104,15 @@ export function auditCampaignKey(row) {
   return project
 }
 
+function endedBeforeOpening(row) {
+  const opening = number(row.deadline)
+  const endedAt = number(row.execution_stopped_at)
+    || (row.result_recorded === true ? number(row.result_ts) : 0)
+    || (['terminated', 'stopped'].includes(row.application_status)
+      ? number(row.application_updated_at) : 0)
+  return opening > 0 && endedAt > 0 && endedAt < opening
+}
+
 function lifecycleFor(rows) {
   const applications = rows.length
   const startedRows = rows.filter(row => number(row.started_at) > 0)
@@ -115,6 +126,18 @@ function lifecycleFor(rows) {
   ))
   // Biliticket 未成功时会持续重试；已结束但没有有效订单号即为人工终止。
   const terminatedRows = finishedRows.filter(row => !successRows.includes(row))
+  const demandGroups = new Map()
+  const successful = new Set(successRows)
+  let excludedBeforeOpening = 0
+  for (const row of startedRows) {
+    if (!successful.has(row) && endedBeforeOpening(row)) {
+      excludedBeforeOpening++
+      continue
+    }
+    // 缺少可靠身份的历史记录分别计数，不能用同名购买人猜测合并。
+    const key = row.demand_key || Symbol()
+    demandGroups.set(key, (demandGroups.get(key) || false) || successful.has(row))
+  }
   return {
     applications,
     // 兼容旧组件与测试；展示层统一使用 applications / “总抢票申请”。
@@ -125,6 +148,9 @@ function lifecycleFor(rows) {
     success: successRows.length,
     tickets: successRows.reduce((sum, row) => sum + auditTicketCount(row), 0),
     successRows,
+    excludedBeforeOpening,
+    demandStarted: demandGroups.size,
+    demandSuccess: [...demandGroups.values()].filter(Boolean).length,
     userApplications: rows.filter(row => row.application_source !== 'admin_manual').length,
     adminApplications: rows.filter(row => row.application_source === 'admin_manual').length,
   }
@@ -173,7 +199,10 @@ function managerRows(rows) {
       terminated: lifecycle.terminated,
       success: lifecycle.success,
       tickets: lifecycle.tickets,
-      successRate: lifecycle.started ? lifecycle.success / lifecycle.started : 0,
+      excludedBeforeOpening: lifecycle.excludedBeforeOpening,
+      demandStarted: lifecycle.demandStarted,
+      demandSuccess: lifecycle.demandSuccess,
+      successRate: lifecycle.demandStarted ? lifecycle.demandSuccess / lifecycle.demandStarted : 0,
     }
   }).sort((left, right) => (
     right.success - left.success
@@ -194,6 +223,54 @@ function campaignStatus(lifecycle, deadline, now) {
     return { code: 'pending', label: '待开始' }
   }
   return { code: 'ended', label: '已结束' }
+}
+
+function applyReviewedCampaign(campaign) {
+  const adjustment = auditReviewAdjustment
+  if (campaign.projectId !== adjustment.projectId || campaign.deadline !== adjustment.deadline) return campaign
+  const batchRows = campaign.rows.filter(row => Math.round(number(row.deadline)) === adjustment.deadline)
+  // 只使用本次人工核验的身份映射，不扩展到同活动的其他批次或其他平台。
+  if (!batchRows.some(row => Object.hasOwn(adjustment.demandGroups, row.demand_key))) return campaign
+  const started = batchRows.filter(row => number(row.started_at) > 0)
+  const participants = started.filter(row => !endedBeforeOpening(row))
+  const reviewedRows = participants.map(row => {
+    const group = adjustment.demandGroups[row.demand_key]
+    return {
+      ...row,
+      demand_key: group ? `reviewed:${group}` : (row.demand_key ? `original:${row.demand_key}` : ''),
+    }
+  })
+  const metricsFor = rows => {
+    const lifecycle = lifecycleFor(rows)
+    return {
+      demandStarted: lifecycle.demandStarted,
+      demandSuccess: lifecycle.demandSuccess,
+      successRate: lifecycle.demandStarted ? lifecycle.demandSuccess / lifecycle.demandStarted : 0,
+    }
+  }
+  const metrics = metricsFor(reviewedRows)
+  const reviewAdjustment = {
+    scopeLabel: adjustment.scopeLabel,
+    note: adjustment.note,
+    excludedBeforeOpening: started.length - participants.length,
+    originalSuccessRate: campaign.successRate,
+  }
+  return {
+    ...campaign,
+    ...metrics,
+    reviewAdjustment,
+    // 订单、票数、申请与执行等事实字段不变，仅调整本次复盘的成功率口径。
+    managers: campaign.managers.map(manager => ({
+      ...manager,
+      ...metricsFor(reviewedRows.filter(row => ownerFor(row).id === manager.id)),
+      reviewAdjustment,
+    })),
+    comparison: {
+      tone: metrics.successRate === 1 ? 'positive' : 'neutral',
+      label: metrics.successRate === 1 ? '本次购买人全部成功' : '本次按购买人复盘',
+      note: `${adjustment.scopeLabel} · ${metrics.demandSuccess}/${metrics.demandStarted} 组购买人达成`,
+    },
+  }
 }
 
 export function buildAuditCampaigns(sourceRows, now = Date.now() / 1000) {
@@ -243,7 +320,7 @@ export function buildAuditCampaigns(sourceRows, now = Date.now() / 1000) {
       orders,
       managers: managerRows(rows),
       ...lifecycle,
-      successRate: lifecycle.started ? lifecycle.success / lifecycle.started : 0,
+      successRate: lifecycle.demandStarted ? lifecycle.demandSuccess / lifecycle.demandStarted : 0,
       resultRate: lifecycle.started ? lifecycle.finished / lifecycle.started : 0,
     }
   }).sort((left, right) => (
@@ -254,10 +331,10 @@ export function buildAuditCampaigns(sourceRows, now = Date.now() / 1000) {
 
   return campaigns.map((campaign, index) => {
     const previous = campaigns[index + 1]
-    if (!previous || !previous.started || !campaign.started) {
+    if (!previous?.demandStarted || !campaign.demandStarted) {
       return {
         ...campaign,
-        comparison: { tone: 'neutral', label: '暂无对比基准', note: '需要至少两个有实际启动记录的活动批次' },
+        comparison: { tone: 'neutral', label: '暂无对比基准', note: '需要至少两个有纳入成功率统计的活动批次' },
       }
     }
     const delta = campaign.successRate - previous.successRate
@@ -276,18 +353,19 @@ export function buildAuditCampaigns(sourceRows, now = Date.now() / 1000) {
         note: `成功率${delta > 0 ? '提升' : '下降'} ${points} 个百分点`,
       },
     }
-  })
+  }).map(applyReviewedCampaign)
 }
 
 function comparisonAgainst(current, previous) {
-  if (!previous?.started || !current?.started) {
+  if (!previous?.demandStarted || !current?.demandStarted) {
     return {
       tone: 'neutral',
       label: previous ? '暂无可比执行数据' : '该活动首次开抢',
-      note: previous ? '两次开抢都需要存在实际启动记录' : '没有更早的开抢时间可供对比',
+      note: previous ? '两次开抢都需要有纳入成功率统计的执行' : '没有更早的开抢时间可供对比',
     }
   }
-  const delta = current.successRate - previous.successRate
+  const previousRate = previous.reviewAdjustment?.originalSuccessRate ?? previous.successRate
+  const delta = current.successRate - previousRate
   const points = Math.abs(delta * 100).toFixed(1)
   if (Math.abs(delta) < 0.0005) {
     return {
@@ -316,7 +394,7 @@ export function buildAuditSaleWindowViews(campaign, now = Date.now() / 1000) {
 
   return views.map((view, index) => ({
     ...view,
-    comparison: comparisonAgainst(view, views[index - 1]),
+    comparison: view.reviewAdjustment ? view.comparison : comparisonAgainst(view, views[index - 1]),
   }))
 }
 
